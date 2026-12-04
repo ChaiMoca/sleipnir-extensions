@@ -6,13 +6,13 @@
 // @include     http://*
 // @include     https://*
 // @require api
-// @version     1.9.5
+// @version     1.9.8
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    var VERSION = '1.9.5';
+    var VERSION = '1.9.8';
     var shieldId = 'sab-test-button';
     var panelId = 'sab-status-panel';
     var easyListStyleId = 'sab-applied-css-style';
@@ -21,7 +21,7 @@
 
     var maxCssSelectors = 3000;
     var maxPrivacySelectors = 2000;
-    var maxDiagnosticElements = 20;
+    var maxDiagnosticElements = 40;
     var maxDiagnosticSelectors = 3;
 
     var filtersLoaded = false;
@@ -285,13 +285,18 @@
             var game8 = [
                 '[id*="ad-container"]',
                 '[id*="ad_container"]',
+                '[id^="google_ads_iframe_"]',
+                '[class*="ad-wrapper"]',
+                '[class*="ad-slot"]',
+                '[class*="ad_slot"]',
+                '[class*="ogy-ad"]',
+                '[id*="ogy-ad"]',
                 '[class~="ad-sticky"]',
                 '[class~="ad-floating"]',
                 '[class~="ad-bottom"]',
                 '[class~="bottom-ad"]',
                 '[class~="fixed-ad"]',
                 '[class~="footer-ad"]',
-                '[class~="ad-slot"]',
                 '[class~="ad-space"]',
                 '[class~="ad-placeholder"]',
                 '[id~="ad-slot"]',
@@ -333,17 +338,46 @@
         return selectors.length;
     }
 
-    function isAdContainer(element) {
+    function isSafeContentContainer(element) {
         if (!element || element.nodeType !== 1) return false;
+
+        var tag = String(element.tagName || '').toLowerCase();
+        if (tag === 'body' || tag === 'html' || tag === 'main' || tag === 'article') {
+            return true;
+        }
 
         var name = '';
         if (typeof element.className === 'string') {
             name += ' ' + element.className;
+        } else if (
+            element.className &&
+            typeof element.className.baseVal === 'string'
+        ) {
+            name += ' ' + element.className.baseVal;
+        }
+        name += ' ' + (element.id || '');
+
+        return /(^|[\s_-])(main|article|content|entry|post|header|footer|nav|navigation|menu|sidebar|comment|comments)([\s_-]|$)/i
+            .test(name);
+    }
+
+    function isAdContainer(element) {
+        if (!element || element.nodeType !== 1) return false;
+        if (isSafeContentContainer(element)) return false;
+
+        var name = '';
+        if (typeof element.className === 'string') {
+            name += ' ' + element.className;
+        } else if (
+            element.className &&
+            typeof element.className.baseVal === 'string'
+        ) {
+            name += ' ' + element.className.baseVal;
         }
 
         name += ' ' + (element.id || '');
 
-        return /(^|[\s_-])(ad|ads|advert|advertisement|adslot|ad-space)([\s_-]|$)/i
+        return /(^|[\s_-])(ad[-_]?slot|ad[-_]?space|ad[-_]?container|ad[-_]?banner|ad[-_]?box|ad[-_]?unit|ads[-_]?box|advert|advertisement|sponsored)([\s_-]|$)/i
             .test(name);
     }
 
@@ -382,6 +416,10 @@
         var j;
 
         for (j = 0; j < 3 && parent; j++) {
+            if (isSafeContentContainer(parent)) {
+                break;
+            }
+
             if (isAdContainer(parent)) {
                 if (parent.style.display !== 'none') {
                     parent.style.setProperty(
@@ -2269,6 +2307,32 @@
         return '種類不明';
     }
 
+    function getParentChainInfo(element, maxDepth) {
+        var parents = [];
+        var current = element ? element.parentElement : null;
+        var depth = 0;
+
+        while (current && current.nodeType === 1 && depth < maxDepth) {
+            var tag = '';
+            var id = '';
+            try {
+                tag = String(current.tagName || 'UNKNOWN').toUpperCase();
+                id = current.id || '';
+            } catch (e) {}
+
+            var cls = getElementClassName(current);
+            var label = tag +
+                (id ? '#' + shortenDiagnosticText(id, 45) : '') +
+                (cls ? '.' + shortenDiagnosticText(cls, 70) : '');
+
+            parents.push(label);
+            current = current.parentElement;
+            depth++;
+        }
+
+        return parents;
+    }
+
     function countHiddenTargets() {
         var result = {
             matchedSelectors: 0,
@@ -2344,12 +2408,14 @@
             var className = getElementClassName(element);
             var likelyAd = isLikelyAdElement(element);
             var selectorList = elementSelectors[i] || [];
+            var parents = getParentChainInfo(element, 2);
 
             result.diagnosticItems.push({
                 number: i + 1,
                 tag: tag,
                 id: shortenDiagnosticText(id, 80),
                 className: shortenDiagnosticText(className, 120),
+                parents: parents,
                 likelyAd: likelyAd,
                 adType: likelyAd ? classifyAdType(element) : '要確認',
                 selectors: selectorList.slice(0, maxDiagnosticSelectors),
@@ -2393,6 +2459,9 @@
             lines.push('タグ：' + item.tag);
             if (item.id) lines.push('ID：' + item.id);
             if (item.className) lines.push('CLASS：' + item.className);
+            if (item.parents && item.parents.length) {
+                lines.push('親要素：' + item.parents.join(' < '));
+            }
 
             if (item.selectors.length) {
                 lines.push('一致セレクタ：');
