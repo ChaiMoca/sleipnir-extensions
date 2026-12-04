@@ -1,26 +1,26 @@
 // ==UserScript==
-// @name        MyAdBlock
+// @name        Simple AD Blocker - All Websites
 // @namespace   custom.sleipnir
 // @author      Custom
-// @description 広告ブロック、要素非表示
+// @description 全サイト広告除去、EasyList・EasyPrivacy解析、通信遮断、広告診断
 // @include     http://*
 // @include     https://*
 // @require api
-// @version     1.9.4
+// @version     1.9.5
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    var VERSION = '1.9.4';
+    var VERSION = '1.9.5';
     var shieldId = 'sab-test-button';
     var panelId = 'sab-status-panel';
     var easyListStyleId = 'sab-applied-css-style';
     var privacyStyleId = 'sab-privacy-css-style';
     var siteStyleId = 'sleipnir-game-filter-combined-style';
 
-    var maxCssSelectors = 1500;
-    var maxPrivacySelectors = 1000;
+    var maxCssSelectors = 3000;
+    var maxPrivacySelectors = 2000;
     var maxDiagnosticElements = 20;
     var maxDiagnosticSelectors = 3;
 
@@ -504,9 +504,9 @@
         );
     }
 
-    function getSelectorPriority(selector) {
-        var value = String(selector).toLowerCase();
-        var score = 0;
+    function getSelectorPriority(selector, isSpecific) {
+        var value = String(selector || '').toLowerCase();
+        var score = isSpecific ? 200 : 0;
 
         var strong = [
             'adsbygoogle', 'google_ads', 'div-gpt-ad',
@@ -529,28 +529,36 @@
 
         var i;
         for (i = 0; i < strong.length; i++) {
-            if (value.indexOf(strong[i]) !== -1) score += 100;
+            if (value.indexOf(strong[i]) !== -1) score += 80;
         }
 
         for (i = 0; i < medium.length; i++) {
-            if (value.indexOf(medium[i]) !== -1) score += 30;
+            if (value.indexOf(medium[i]) !== -1) score += 25;
         }
 
-        if (/(^|[^a-z])ads?([^a-z]|$)/i.test(value)) score += 20;
-        if (value.indexOf('[id') !== -1) score += 5;
-        if (value.indexOf('[class') !== -1) score += 5;
-        if (value.indexOf('iframe') !== -1) score += 10;
+        if (/(^|[^a-z])ads?([^a-z]|$)/i.test(value)) score += 15;
+
+        /* 具体性の高いセレクタを優先 */
+        if (value.indexOf('#') !== -1 || value.indexOf('[id') !== -1) score += 20;
+        if (value.indexOf('.') !== -1 || value.indexOf('[class') !== -1) score += 12;
+        if (value.indexOf('[') !== -1) score += 8;
+        if (value.indexOf('iframe') !== -1) score += 15;
+
+        /* 過剰に広いワイルドカードや単一タグ指定は少し下げる */
+        if (value === '*' || value.indexOf('*=') !== -1) score -= 10;
+        if (/^[a-z0-9-]+$/.test(value)) score -= 15;
 
         return score;
     }
 
-    function sortSelectorsByPriority(selectors) {
+    function sortSelectorsByPriority(selectors, isSpecific) {
         var items = [];
+        var i;
 
-        for (var i = 0; i < selectors.length; i++) {
+        for (i = 0; i < selectors.length; i++) {
             items.push({
                 selector: selectors[i],
-                score: getSelectorPriority(selectors[i]),
+                score: getSelectorPriority(selectors[i], isSpecific),
                 order: i
             });
         }
@@ -592,8 +600,8 @@
             }
         }
 
-        filteredSpecific = sortSelectorsByPriority(filteredSpecific);
-        filteredGeneral = sortSelectorsByPriority(filteredGeneral);
+        filteredSpecific = sortSelectorsByPriority(filteredSpecific, true);
+        filteredGeneral = sortSelectorsByPriority(filteredGeneral, false);
 
         var selectors = [];
         for (i = 0; i < filteredSpecific.length && selectors.length < limit; i++) {
@@ -717,6 +725,15 @@
         } catch (e) {
             return null;
         }
+    }
+
+    function ensureNetworkRuleRegex(rule) {
+        if (!rule) return null;
+        if (rule.regexCompiled) return rule.regex;
+
+        rule.regexCompiled = true;
+        rule.regex = convertNetworkPattern(rule.pattern, rule.matchCase);
+        return rule.regex;
     }
 
     /* HTTPメソッド正規化 */
@@ -1001,21 +1018,11 @@
             return;
         }
 
-        var regex = convertNetworkPattern(pattern, options.matchCase);
-
-        if (!regex) {
-            result.unsupported++;
-            recordUnsupportedNetworkRule(
-                'パターン変換エラー',
-                originalLine
-            );
-            return;
-        }
-
         var rule = {
             source: sourceName,
             pattern: pattern,
-            regex: regex,
+            regex: null,
+            regexCompiled: false,
             exception: exception,
             positiveTypes: options.positiveTypes,
             negativeTypes: options.negativeTypes,
@@ -1251,8 +1258,11 @@
             }
         }
 
+        var compiledRegex = ensureNetworkRuleRegex(rule);
+        if (!compiledRegex) return false;
+
         try {
-            return rule.regex.test(requestUrl);
+            return compiledRegex.test(requestUrl);
         } catch (e) {
             return false;
         }
@@ -1285,6 +1295,7 @@
         function makeTestRule(options) {
             return {
                 regex: /test-endpoint/,
+                regexCompiled: true,
                 positiveTypes: options.positiveTypes || [],
                 negativeTypes: options.negativeTypes || [],
                 positiveMethods: options.positiveMethods || [],
@@ -2801,27 +2812,7 @@
         setStatusText('sab-network-status', filterStatus.network);
     }
 
-    function loadFilters() {
-        if (filtersLoaded) return;
-        filtersLoaded = true;
-
-        resetNetworkRuleDiagnostics();
-
-        setPanelStatus('easyList', 'sab-easylist-status', '取得中...');
-        setPanelStatus('privacy', 'sab-privacy-status', '取得中...');
-        setPanelStatus('ruleStats', 'sab-rule-stats', '解析中...');
-        setPanelStatus('appliedCss', 'sab-applied-css', '適用中...');
-        setPanelStatus('privacyCss', 'sab-privacy-css', '適用中...');
-        setPanelStatus('siteCss', 'sab-site-css', siteAppliedCount + '件');
-        setPanelStatus('elementCount', 'sab-element-count', '診断は手動更新');
-
-        if (typeof SLEX_httpGet !== 'function') {
-            setPanelStatus('easyList', 'sab-easylist-status', '取得不可：SLEX_httpGetなし');
-            setPanelStatus('privacy', 'sab-privacy-status', '取得不可：SLEX_httpGetなし');
-            return;
-        }
-
-        var currentHost = getCurrentHost();
+    function processEasyList(currentHost) {
         var easyListText = '';
 
         try {
@@ -2896,7 +2887,9 @@
             setPanelStatus('ruleStats', 'sab-rule-stats', 'エラー');
             setPanelStatus('appliedCss', 'sab-applied-css', 'エラー');
         }
+    }
 
+    function processEasyPrivacy(currentHost) {
         var easyPrivacyText = '';
 
         try {
@@ -2959,7 +2952,9 @@
             setPanelStatus('privacy', 'sab-privacy-status', 'エラー');
             setPanelStatus('privacyCss', 'sab-privacy-css', 'エラー');
         }
+    }
 
+    function finalizeFilterInitialization() {
         updateNetworkStatsFromParsed();
         installNetworkHooks();
         updateNetworkStatus();
@@ -2968,6 +2963,39 @@
         setPanelStatus('elementCount', 'sab-element-count', '診断は手動更新');
 
         updateFilterPanel();
+    }
+
+    function loadFilters() {
+        if (filtersLoaded) return;
+        filtersLoaded = true;
+
+        resetNetworkRuleDiagnostics();
+
+        setPanelStatus('easyList', 'sab-easylist-status', '取得中...');
+        setPanelStatus('privacy', 'sab-privacy-status', '取得中...');
+        setPanelStatus('ruleStats', 'sab-rule-stats', '解析中...');
+        setPanelStatus('appliedCss', 'sab-applied-css', '適用中...');
+        setPanelStatus('privacyCss', 'sab-privacy-css', '適用中...');
+        setPanelStatus('siteCss', 'sab-site-css', siteAppliedCount + '件');
+        setPanelStatus('elementCount', 'sab-element-count', '診断は手動更新');
+
+        if (typeof SLEX_httpGet !== 'function') {
+            setPanelStatus('easyList', 'sab-easylist-status', '取得不可：SLEX_httpGetなし');
+            setPanelStatus('privacy', 'sab-privacy-status', '取得不可：SLEX_httpGetなし');
+            return;
+        }
+
+        var currentHost = getCurrentHost();
+
+        processEasyList(currentHost);
+
+        setTimeout(function () {
+            processEasyPrivacy(currentHost);
+
+            setTimeout(function () {
+                finalizeFilterInitialization();
+            }, 30);
+        }, 30);
     }
 
     function createPanel() {
