@@ -1,22 +1,22 @@
 // ==UserScript==
-// @name        MyAdBlock
+// @name        MyAdCleaner
 // @namespace   custom.sleipnir
 // @author      666
 // @description 広告除去、EasyList・EasyPrivacy解析、通信遮断、広告診断
 // @include     http://*
 // @include     https://*
 // @require api
-// @version     2.3.0
+// @version     2.4.0
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    var VERSION = '2.3.0';
-    var shieldId = 'sab-test-button';
-    var panelId = 'sab-status-panel';
-    var easyListStyleId = 'sab-applied-css-style';
-    var privacyStyleId = 'sab-privacy-css-style';
+    var VERSION = '2.4.0';
+    var shieldId = 'mac-test-button';
+    var panelId = 'mac-status-panel';
+    var easyListStyleId = 'mac-applied-css-style';
+    var privacyStyleId = 'mac-privacy-css-style';
     var siteStyleId = 'sleipnir-game-filter-combined-style';
 
     var maxCssSelectors = 3000;
@@ -89,7 +89,7 @@
     var checkedElements = (typeof WeakMap === 'function') ? new WeakMap() : null;
 
     /* 要素遮断のサイト別スイッチ（localStorageはオリジン単位なので、そのままサイト別になる） */
-    var ELEMENT_BLOCK_STORAGE_KEY = 'sab-element-block';
+    var ELEMENT_BLOCK_STORAGE_KEY = 'mac-element-block';
     var elementBlockEnabled = true;
 
     try {
@@ -182,8 +182,57 @@
         }
     }
 
+    /*
+     * TLDワイルドカード（例: google.*）の判定。
+     * 「ラベル境界でドメインに続く部分」が、もっともらしいTLDのときだけ一致とする。
+     *   google.com / google.co.jp / google.com.br → 一致
+     *   google.evil.com（evil.com はTLDではない） → 不一致
+     */
+    var ENTITY_SECOND_LEVEL = {
+        co: 1, com: 1, net: 1, org: 1, ne: 1, or: 1, ac: 1, go: 1,
+        gov: 1, edu: 1, ed: 1, gr: 1, lg: 1, ad: 1, mil: 1, ltd: 1,
+        plc: 1, nom: 1, gen: 1, sch: 1
+    };
+
+    function isPlausibleTldPart(rest) {
+        if (!rest) return false;
+
+        var labels = rest.split('.');
+
+        if (labels.length === 1) return labels[0].length > 0;
+
+        if (labels.length === 2) {
+            return ENTITY_SECOND_LEVEL[labels[0]] === 1 && labels[1].length === 2;
+        }
+
+        return false;
+    }
+
+    function hostMatchesEntityDomain(currentHost, base) {
+        if (!currentHost || !base) return false;
+
+        var padded = '.' + currentHost.toLowerCase();
+        var needle = '.' + base.toLowerCase() + '.';
+        var pos = padded.indexOf(needle);
+
+        while (pos !== -1) {
+            if (isPlausibleTldPart(padded.substring(pos + needle.length))) {
+                return true;
+            }
+
+            pos = padded.indexOf(needle, pos + 1);
+        }
+
+        return false;
+    }
+
     function hostMatchesDomain(currentHost, domain) {
         if (!currentHost || !domain) return false;
+
+        if (domain.length > 2 && domain.slice(-2) === '.*') {
+            return hostMatchesEntityDomain(currentHost, domain.slice(0, -2));
+        }
+
         return currentHost === domain ||
             currentHost.slice(-(domain.length + 1)) === '.' + domain;
     }
@@ -366,21 +415,21 @@
         activeSiteSelectors = selectors.slice(0);
         siteAppliedCount = selectors.length;
 
-        if (document.getElementById(siteStyleId)) {
+        if (managedStyles[siteStyleId]) {
             return siteAppliedCount;
         }
 
         if (!selectors.length) return 0;
 
-        var style = document.createElement('style');
-        style.id = siteStyleId;
-        style.type = 'text/css';
-        style.appendChild(document.createTextNode(
-            selectors.join(',') +
-            '{display:none !important;visibility:hidden !important;}'
-        ));
+        var siteRules = [];
 
-        (document.head || document.documentElement).appendChild(style);
+        for (var si = 0; si < selectors.length; si++) {
+            siteRules.push(
+                selectors[si] + '{display:none !important;visibility:hidden !important;}'
+            );
+        }
+
+        installManagedStyle(siteStyleId, siteRules);
         return selectors.length;
     }
 
@@ -580,6 +629,7 @@
             selector.indexOf(':contains(') !== -1 ||
             selector.indexOf(':matches-css:') !== -1 ||
             selector.indexOf(':matches-css(') !== -1 ||
+            /:(?:-ext-[a-z-]+|has-text|matches-(?:media|path|attr|property)|xpath|style|remove|others|upward|nth-ancestor|min-text-length|watch-attr|if|if-not|not-has-text)\(/i.test(selector) ||
             selector.indexOf('{') !== -1 ||
             selector.indexOf('}') !== -1 ||
             selector.indexOf(';') !== -1 ||
@@ -723,19 +773,213 @@
         };
     }
 
+    /* ===== CSS適用の管理 =====
+     * 1) adoptedStyleSheets を優先（<style>要素のCSP制限・DOM書き換えの影響を受けにくい）
+     * 2) 使えない環境では <style> 要素にフォールバック
+     * 適用後に「ブラウザが実際に受け入れたルール数」を確認し、
+     * 外された場合（<style>の削除、adoptedStyleSheetsの上書き）は再度取り付ける。
+     */
+    var managedStyles = {};
+    var styleReattachCount = 0;
+    var styleWatchTimer = null;
+    var STYLE_WATCH_INTERVAL = 5000;
+
+    function adoptedSheetsSupported() {
+        try {
+            return typeof CSSStyleSheet === 'function' &&
+                typeof CSSStyleSheet.prototype.replaceSync === 'function' &&
+                typeof document.adoptedStyleSheets !== 'undefined';
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function addAdoptedSheet(sheet) {
+        var current = document.adoptedStyleSheets;
+
+        if (Array.prototype.indexOf.call(current, sheet) !== -1) return true;
+
+        /* FrozenArray の環境でも動くよう、新しい配列を代入する */
+        document.adoptedStyleSheets = Array.prototype.slice.call(current).concat([sheet]);
+
+        return Array.prototype.indexOf.call(document.adoptedStyleSheets, sheet) !== -1;
+    }
+
+    function removeAdoptedSheet(sheet) {
+        try {
+            var current = Array.prototype.slice.call(document.adoptedStyleSheets);
+            var i = current.indexOf(sheet);
+
+            if (i !== -1) {
+                current.splice(i, 1);
+                document.adoptedStyleSheets = current;
+            }
+        } catch (e) {}
+    }
+
+    function countStyleElementRules(style) {
+        try {
+            return style && style.sheet && style.sheet.cssRules ?
+                style.sheet.cssRules.length : 0;
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    function removeManagedStyle(id) {
+        var entry = managedStyles[id];
+
+        delete managedStyles[id];
+
+        if (entry) {
+            if (entry.mode === 'adopted' && entry.sheet) {
+                removeAdoptedSheet(entry.sheet);
+            }
+
+            if (entry.el && entry.el.parentNode) {
+                try { entry.el.parentNode.removeChild(entry.el); } catch (e) {}
+            }
+        }
+
+        /* 旧バージョンや他経路で残った同IDの要素も取り除く */
+        try {
+            var stale = document.getElementById(id);
+            if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+        } catch (e) {}
+    }
+
+    function installManagedStyle(id, rules) {
+        removeManagedStyle(id);
+
+        var entry = {
+            id: id,
+            expected: rules.length,
+            css: rules.join('\n'),
+            mode: '',
+            sheet: null,
+            el: null,
+            count: 0
+        };
+
+        if (adoptedSheetsSupported()) {
+            try {
+                var sheet = new CSSStyleSheet();
+                sheet.replaceSync(entry.css);
+
+                if (sheet.cssRules.length > 0 && addAdoptedSheet(sheet)) {
+                    entry.mode = 'adopted';
+                    entry.sheet = sheet;
+                    entry.count = sheet.cssRules.length;
+                }
+            } catch (e) {}
+        }
+
+        if (!entry.mode) {
+            try {
+                var parent = document.head || document.documentElement || document.body;
+
+                if (parent) {
+                    var style = document.createElement('style');
+                    style.id = id;
+                    style.type = 'text/css';
+                    style.textContent = entry.css;
+                    parent.appendChild(style);
+
+                    entry.mode = 'style';
+                    entry.el = style;
+                    entry.count = countStyleElementRules(style);
+                }
+            } catch (e) {}
+        }
+
+        if (entry.mode) managedStyles[id] = entry;
+
+        return {
+            count: entry.count,
+            installed: !!entry.mode && entry.count > 0,
+            mode: entry.mode
+        };
+    }
+
+    /* ブラウザが実際にルールを受け入れ、文書に取り付いているか */
+    function isManagedStyleEffective(id) {
+        var entry = managedStyles[id];
+
+        if (!entry || entry.count <= 0) return false;
+
+        try {
+            if (entry.mode === 'adopted') {
+                return Array.prototype.indexOf.call(
+                    document.adoptedStyleSheets, entry.sheet
+                ) !== -1;
+            }
+
+            return !!entry.el &&
+                entry.el.isConnected !== false &&
+                !!entry.el.parentNode &&
+                countStyleElementRules(entry.el) > 0;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function describeManagedStyle(id) {
+        var entry = managedStyles[id];
+
+        if (!entry) return '未適用';
+
+        if (entry.mode === 'adopted') {
+            return 'adoptedStyleSheets' +
+                (entry.count < entry.expected ?
+                    '・' + (entry.expected - entry.count) + '件はブラウザが無効と判断' : '');
+        }
+
+        if (entry.count <= 0) {
+            return '<style>・ルールが反映されていません（CSPで拒否された可能性）';
+        }
+
+        return '<style>' +
+            (entry.count < entry.expected ?
+                '・' + (entry.expected - entry.count) + '件はブラウザが無効と判断' : '');
+    }
+
+    /* 外された管理対象CSSを取り付け直す */
+    function ensureManagedStylesAttached() {
+        for (var id in managedStyles) {
+            if (!Object.prototype.hasOwnProperty.call(managedStyles, id)) continue;
+
+            var entry = managedStyles[id];
+
+            try {
+                if (entry.mode === 'adopted') {
+                    if (Array.prototype.indexOf.call(
+                        document.adoptedStyleSheets, entry.sheet
+                    ) === -1) {
+                        if (addAdoptedSheet(entry.sheet)) styleReattachCount++;
+                    }
+                } else if (entry.el && (entry.el.isConnected === false || !entry.el.parentNode)) {
+                    var parent = document.head || document.documentElement || document.body;
+
+                    if (parent) {
+                        parent.appendChild(entry.el);
+                        styleReattachCount++;
+                    }
+                }
+            } catch (e) {}
+        }
+    }
+
     function applyCssRules(selectors, styleId, limit) {
         if (!selectors || !selectors.length) {
             return { count: 0, installed: false, selectors: [] };
         }
 
         try {
-            var parent = document.head || document.documentElement || document.body;
-            if (!parent) return { count: 0, installed: false, selectors: [] };
-
-            var oldStyle = document.getElementById(styleId);
-            if (oldStyle && oldStyle.parentNode) {
-                oldStyle.parentNode.removeChild(oldStyle);
+            if (!(document.head || document.documentElement || document.body)) {
+                return { count: 0, installed: false, selectors: [] };
             }
+
+            removeManagedStyle(styleId);
 
             var rules = [];
             var validSelectors = [];
@@ -758,15 +1002,11 @@
                 return { count: 0, installed: false, selectors: [] };
             }
 
-            var style = document.createElement('style');
-            style.id = styleId;
-            style.type = 'text/css';
-            style.textContent = rules.join('\n');
-            parent.appendChild(style);
+            var applied = installManagedStyle(styleId, rules);
 
             return {
-                count: rules.length,
-                installed: true,
+                count: applied.count,
+                installed: applied.installed,
                 selectors: validSelectors
             };
         } catch (e) {
@@ -930,8 +1170,8 @@
 
     function inferResourceTypeFromFetch(input, init) {
         try {
-            if (init && typeof init === 'object' && init.__sabResourceType) {
-                return normalizeResourceType(init.__sabResourceType);
+            if (init && typeof init === 'object' && init.__macResourceType) {
+                return normalizeResourceType(init.__macResourceType);
             }
 
             if (input && typeof input === 'object' && typeof input.destination === 'string') {
@@ -944,8 +1184,8 @@
 
     function inferResourceTypeFromXhr(xhr) {
         try {
-            if (xhr && xhr.__sabResourceType) {
-                return normalizeResourceType(xhr.__sabResourceType);
+            if (xhr && xhr.__macResourceType) {
+                return normalizeResourceType(xhr.__macResourceType);
             }
         } catch (e) {}
 
@@ -1584,7 +1824,7 @@
             );
         }
 
-        lines.push('Simple AD Blocker v' + VERSION);
+        lines.push('MyAdCleaner v' + VERSION);
         lines.push('POST・除外ドメイン条件テスト');
         lines.push('実行日時：' + new Date().toLocaleString());
         lines.push('実際の通信：なし');
@@ -1771,7 +2011,7 @@
         lastConditionTestText = lines.join('\n');
 
         var output = document.getElementById(
-            'sab-condition-test-details'
+            'mac-condition-test-details'
         );
 
         if (output) {
@@ -1779,7 +2019,7 @@
         }
 
         var status = document.getElementById(
-            'sab-condition-test-status'
+            'mac-condition-test-status'
         );
 
         if (status) {
@@ -1794,8 +2034,8 @@
     function copyConditionTestText() {
         copyText(
             lastConditionTestText || '条件テスト結果はありません。',
-            'sab-condition-test-details',
-            'sab-condition-test-copy-status'
+            'mac-condition-test-details',
+            'mac-condition-test-copy-status'
         );
     }
 
@@ -1820,7 +2060,7 @@
                 'fetchフックが利用できないため、テストを実行できません。';
 
             var unavailableOutput = document.getElementById(
-                'sab-fetch-test-details'
+                'mac-fetch-test-details'
             );
 
             if (unavailableOutput) {
@@ -1828,7 +2068,7 @@
             }
 
             setStatusText(
-                'sab-fetch-test-status',
+                'mac-fetch-test-status',
                 '実行不可：fetchフックが未導入です'
             );
             return;
@@ -1836,13 +2076,13 @@
 
         fetchTestRunning = true;
 
-        var runButton = document.getElementById('sab-fetch-test-run');
+        var runButton = document.getElementById('mac-fetch-test-run');
         if (runButton) {
             runButton.disabled = true;
             runButton.textContent = 'テスト実行中...';
         }
 
-        setStatusText('sab-fetch-test-status', 'テスト実行中...');
+        setStatusText('mac-fetch-test-status', 'テスト実行中...');
 
         /*
          * テストは専用のルールセットとセッション印で完結させる。
@@ -1850,10 +2090,10 @@
          */
         fetchTestSession = { ruleSet: null };
 
-        var testUrl = 'https://fetch-test.invalid/sab-test';
+        var testUrl = 'https://fetch-test.invalid/mac-test';
         var restored = false;
 
-        lines.push('Simple AD Blocker v' + VERSION);
+        lines.push('MyAdCleaner v' + VERSION);
         lines.push('fetch通信遮断テスト');
         lines.push('実行日時：' + new Date().toLocaleString());
         lines.push('テストURL：' + testUrl);
@@ -1869,7 +2109,7 @@
 
         function setTestRule(method) {
             var parsed = parseNetworkRules(
-                '||fetch-test.invalid/sab-test^$xmlhttprequest,method=' +
+                '||fetch-test.invalid/mac-test^$xmlhttprequest,method=' +
                 method,
                 'fetch-test'
             );
@@ -1895,7 +2135,7 @@
                 try {
                     requestPromise = window.fetch(testUrl, {
                         method: method,
-                        __sabFetchTest: fetchTestSession
+                        __macFetchTest: fetchTestSession
                     });
                 } catch (e) {
                     reject(e);
@@ -1911,7 +2151,7 @@
                 requestPromise.then(function (response) {
                     var allowed =
                         response &&
-                        response.__sabFetchTestAllowed === true;
+                        response.__macFetchTestAllowed === true;
 
                     var ok = !expectedBlocked && allowed;
 
@@ -1934,7 +2174,7 @@
 
                     var blockedByFilter =
                         message.indexOf(
-                            'Simple AD Blocker: blocked by filter'
+                            'MyAdCleaner: blocked by filter'
                         ) !== -1;
 
                     var ok = expectedBlocked && blockedByFilter;
@@ -1977,7 +2217,7 @@
             lastFetchTestText = lines.join('\n');
 
             var output = document.getElementById(
-                'sab-fetch-test-details'
+                'mac-fetch-test-details'
             );
 
             if (output) {
@@ -1985,7 +2225,7 @@
             }
 
             var status = document.getElementById(
-                'sab-fetch-test-status'
+                'mac-fetch-test-status'
             );
 
             if (status) {
@@ -2066,7 +2306,7 @@
             lastFetchTestText = lines.join('\n');
 
             var output = document.getElementById(
-                'sab-fetch-test-details'
+                'mac-fetch-test-details'
             );
 
             if (output) {
@@ -2074,7 +2314,7 @@
             }
 
             setStatusText(
-                'sab-fetch-test-status',
+                'mac-fetch-test-status',
                 'テスト実行エラー'
             );
 
@@ -2090,8 +2330,8 @@
     function copyFetchTestText() {
         copyText(
             lastFetchTestText || 'fetchテスト結果はありません。',
-            'sab-fetch-test-details',
-            'sab-fetch-test-copy-status'
+            'mac-fetch-test-details',
+            'mac-fetch-test-copy-status'
         );
     }
 
@@ -2381,9 +2621,9 @@
 
         if (!document.getElementById(panelId)) return;
 
-        setStatusText('sab-network-status', value);
+        setStatusText('mac-network-status', value);
         setStatusText(
-            'sab-network-detail',
+            'mac-network-detail',
             '判定 ' + networkStats.checked +
             ' / 例外 ' + networkStats.exceptions +
             ' / fetch ' + networkStats.fetchBlocked +
@@ -2418,7 +2658,7 @@
                     if (
                         fetchTestSession &&
                         init &&
-                        init.__sabFetchTest === fetchTestSession
+                        init.__macFetchTest === fetchTestSession
                     ) {
                         testSession = fetchTestSession;
                     }
@@ -2461,12 +2701,12 @@
                         testSession.ruleSet
                     )) {
                         return Promise.reject(
-                            new TypeError('Simple AD Blocker: blocked by filter')
+                            new TypeError('MyAdCleaner: blocked by filter')
                         );
                     }
 
                     return Promise.resolve({
-                        __sabFetchTestAllowed: true
+                        __macFetchTestAllowed: true
                     });
                 }
 
@@ -2482,7 +2722,7 @@
                     scheduleNetworkStatusUpdate();
 
                     return Promise.reject(
-                        new TypeError('Simple AD Blocker: blocked by filter')
+                        new TypeError('MyAdCleaner: blocked by filter')
                     );
                 }
 
@@ -2530,13 +2770,13 @@
          * 発火せず捨てる。これにより、新しい正当な通信へ偽の
          * error / loadend が届くのを防ぐ。
          */
-        var generation = (xhr.__sabXhrGen = (xhr.__sabXhrGen || 0) + 1);
+        var generation = (xhr.__macXhrGen = (xhr.__macXhrGen || 0) + 1);
         var types = ['readystatechange', 'error', 'loadend'];
 
         setTimeout(function () {
             for (var i = 0; i < types.length; i++) {
                 /* ハンドラ内で open() し直された場合も、残りのイベントは止める */
-                if (xhr.__sabXhrGen !== generation || !xhr.__sabBlocked) return;
+                if (xhr.__macXhrGen !== generation || !xhr.__macBlocked) return;
                 fireXhrEvent(xhr, types[i]);
             }
         }, 0);
@@ -2564,14 +2804,14 @@
             var nativeSend = prototype.send;
 
             prototype.open = function (method, url) {
-                this.__sabRequestUrl = resolveRequestUrl(url);
-                this.__sabRequestMethod = normalizeRequestMethod(method);
-                this.__sabResourceType = normalizeResourceType(
-                    this.__sabResourceType || 'xmlhttprequest'
+                this.__macRequestUrl = resolveRequestUrl(url);
+                this.__macRequestMethod = normalizeRequestMethod(method);
+                this.__macResourceType = normalizeResourceType(
+                    this.__macResourceType || 'xmlhttprequest'
                 );
-                this.__sabXhrGen = (this.__sabXhrGen || 0) + 1;
-                if (this.__sabBlocked) clearBlockedXhrState(this);
-                this.__sabBlocked = false;
+                this.__macXhrGen = (this.__macXhrGen || 0) + 1;
+                if (this.__macBlocked) clearBlockedXhrState(this);
+                this.__macBlocked = false;
                 return nativeOpen.apply(this, arguments);
             };
 
@@ -2580,9 +2820,9 @@
 
             if (typeof nativeAbort === 'function') {
                 prototype.abort = function () {
-                    if (this.__sabBlocked) {
-                        this.__sabXhrGen = (this.__sabXhrGen || 0) + 1;
-                        this.__sabBlocked = false;
+                    if (this.__macBlocked) {
+                        this.__macXhrGen = (this.__macXhrGen || 0) + 1;
+                        this.__macBlocked = false;
                         clearBlockedXhrState(this);
                     }
 
@@ -2591,8 +2831,8 @@
             }
 
             prototype.send = function () {
-                var requestUrl = this.__sabRequestUrl || '';
-                var requestMethod = this.__sabRequestMethod || 'GET';
+                var requestUrl = this.__macRequestUrl || '';
+                var requestMethod = this.__macRequestMethod || 'GET';
                 var resourceType = inferResourceTypeFromXhr(this);
 
                 if (
@@ -2603,7 +2843,7 @@
                         requestMethod
                     )
                 ) {
-                    this.__sabBlocked = true;
+                    this.__macBlocked = true;
                     networkStats.xhrBlocked++;
 
                     failBlockedXhr(this);
@@ -2761,7 +3001,7 @@
 
         try {
             (nativeElementSetAttribute || el.setAttribute)
-                .call(el, 'data-sab-blocked-srcset', '1');
+                .call(el, 'data-mac-blocked-srcset', '1');
         } catch (e) {}
 
         var tag = String(el.localName || '').toLowerCase();
@@ -2781,7 +3021,7 @@
     function markElementBlocked(el) {
         try {
             (nativeElementSetAttribute || el.setAttribute)
-                .call(el, 'data-sab-blocked', '1');
+                .call(el, 'data-mac-blocked', '1');
         } catch (e) {}
     }
 
@@ -2855,7 +3095,7 @@
                         neutralizeBlockedSrcset(el);
                         el.removeAttribute('srcset');
                     }
-                } else if (el.getAttribute('data-sab-blocked') !== '1' &&
+                } else if (el.getAttribute('data-mac-blocked') !== '1' &&
                     shouldBlockElementUrl(value, type)) {
                     removeBlockedElement(el, type);
                     return;
@@ -3181,11 +3421,11 @@
 
     function updateElementBlockUi() {
         setStatusText(
-            'sab-element-block-status',
+            'mac-element-block-status',
             elementBlockEnabled ? 'ON' : 'OFF'
         );
 
-        var button = document.getElementById('sab-element-block-toggle');
+        var button = document.getElementById('mac-element-block-toggle');
 
         if (button) {
             button.textContent = elementBlockEnabled ? 'OFFにする' : 'ONにする';
@@ -3475,7 +3715,7 @@
     function setDiagnosticText(text) {
         lastDiagnosticText = String(text || '');
 
-        var output = document.getElementById('sab-diagnostic-details');
+        var output = document.getElementById('mac-diagnostic-details');
         if (output) output.value = lastDiagnosticText;
     }
 
@@ -3535,7 +3775,7 @@
     }
 
     function setCopyStatus(message, color) {
-        var status = document.getElementById('sab-copy-status');
+        var status = document.getElementById('mac-copy-status');
         if (!status) return;
 
         status.textContent = message;
@@ -3621,13 +3861,13 @@
     function copyDiagnosticText() {
         copyText(
             lastDiagnosticText || '診断結果はありません。',
-            'sab-diagnostic-details',
-            'sab-copy-status'
+            'mac-diagnostic-details',
+            'mac-copy-status'
         );
     }
 
     function setSelfDiagnosticStatus(message, color) {
-        var status = document.getElementById('sab-self-diagnostic-status');
+        var status = document.getElementById('mac-self-diagnostic-status');
         if (!status) return;
 
         status.textContent = message;
@@ -3635,7 +3875,7 @@
     }
 
     function setSelfDiagnosticCopyStatus(message, color) {
-        var status = document.getElementById('sab-self-diagnostic-copy-status');
+        var status = document.getElementById('mac-self-diagnostic-copy-status');
         if (!status) return;
 
         status.textContent = message;
@@ -3706,7 +3946,7 @@
             if (detail) lines.push('  ' + detail);
         }
 
-        lines.push('Simple AD Blocker v' + VERSION);
+        lines.push('MyAdCleaner v' + VERSION);
         lines.push('自己診断結果');
         lines.push('実行日時：' + new Date().toLocaleString());
         lines.push('対象サイト：' + getCurrentHost());
@@ -3734,19 +3974,22 @@
         addResult('EasyList解析', easyListParsed,
             easyListParsed ? '解析処理が完了しています' : '未完了');
 
-        var easyListStyle = document.getElementById(easyListStyleId);
         addResult('EasyList CSS適用',
-            easyListCssInstalled && !!easyListStyle && easyListAppliedCount > 0,
-            easyListAppliedCount + '件');
+            easyListCssInstalled && isManagedStyleEffective(easyListStyleId) &&
+                easyListAppliedCount > 0,
+            easyListAppliedCount + '件（' + describeManagedStyle(easyListStyleId) + '）');
 
         addResult('EasyPrivacy取得', easyPrivacyFetched, filterStatus.privacy);
         addResult('EasyPrivacy解析', easyPrivacyParsed,
             easyPrivacyParsed ? 'CSS・通信ルールの解析が完了しています' : '解析未完了');
 
-        var privacyStyle = document.getElementById(privacyStyleId);
         addResult('EasyPrivacy CSS適用',
-            easyPrivacyCssInstalled && !!privacyStyle && privacyAppliedCount > 0,
-            privacyAppliedCount + '件');
+            easyPrivacyCssInstalled && isManagedStyleEffective(privacyStyleId) &&
+                privacyAppliedCount > 0,
+            privacyAppliedCount + '件（' + describeManagedStyle(privacyStyleId) + '）');
+
+        addResult('CSS再取り付け', null,
+            '外されたCSSを取り付け直した回数: ' + styleReattachCount);
 
         addResult('通信ルール解析', networkStats.supported > 0,
             '対応 ' + networkStats.supported +
@@ -3777,23 +4020,23 @@
             observerStarted && observer ? 'DOM監視を開始しています' : '監視が開始されていません');
 
         addResult('広告診断欄',
-            !!document.getElementById('sab-diagnostic-details'),
+            !!document.getElementById('mac-diagnostic-details'),
             '広告診断表示欄');
 
         addResult('広告診断コピー機能',
-            !!document.getElementById('sab-diagnostic-copy'),
+            !!document.getElementById('mac-diagnostic-copy'),
             'コピー操作ボタン');
 
         addResult('自己診断表示欄',
-            !!document.getElementById('sab-self-diagnostic-details'),
+            !!document.getElementById('mac-self-diagnostic-details'),
             '自己診断表示欄');
 
         addResult('条件テスト欄',
-            !!document.getElementById('sab-condition-test-details'),
+            !!document.getElementById('mac-condition-test-details'),
             'POST・除外ドメイン条件テスト表示欄');
 
         addResult('fetchテスト欄',
-            !!document.getElementById('sab-fetch-test-details'),
+            !!document.getElementById('mac-fetch-test-details'),
             'fetch通信遮断テスト表示欄');
 
         lines.push('');
@@ -3825,7 +4068,7 @@
 
         lastSelfDiagnosticText = lines.join('\n');
 
-        var output = document.getElementById('sab-self-diagnostic-details');
+        var output = document.getElementById('mac-self-diagnostic-details');
         if (output) output.value = lastSelfDiagnosticText;
 
         setSelfDiagnosticStatus(
@@ -3837,8 +4080,8 @@
     function copySelfDiagnosticText() {
         copyText(
             lastSelfDiagnosticText,
-            'sab-self-diagnostic-details',
-            'sab-self-diagnostic-copy-status'
+            'mac-self-diagnostic-details',
+            'mac-self-diagnostic-copy-status'
         );
     }
 
@@ -3853,7 +4096,7 @@
         lastElementCount = result.matchedElements;
         diagnosticInitialScanDone = true;
 
-        setPanelStatus('elementCount', 'sab-element-count', value);
+        setPanelStatus('elementCount', 'mac-element-count', value);
         renderDiagnosticDetails(result.diagnosticItems, result.matchedElements);
         setCopyStatus('診断結果を更新しました。', '#555555');
     }
@@ -3879,6 +4122,7 @@
 
         updateTimer = setTimeout(function () {
             updateTimer = null;
+            ensureManagedStylesAttached();
             showShield();
         }, updateDelay);
     }
@@ -3891,6 +4135,7 @@
 
         observer = new MutationObserver(function (mutations) {
             var changed = false;
+            var styleRemoved = false;
             var needWork = isTargetDomain || elementBlockActive();
             var i, j, mutation, node;
 
@@ -3901,6 +4146,15 @@
             for (i = 0; i < mutations.length; i++) {
                 mutation = mutations[i];
                 if (mutation.type !== 'childList') continue;
+
+                /* 自分のCSS要素が外されたら、すぐ取り付け直す */
+                for (j = 0; mutation.removedNodes && j < mutation.removedNodes.length; j++) {
+                    node = mutation.removedNodes[j];
+
+                    if (node && node.nodeType === 1 && isOwnStyleNode(node)) {
+                        styleRemoved = true;
+                    }
+                }
 
                 for (j = 0; j < mutation.addedNodes.length; j++) {
                     node = mutation.addedNodes[j];
@@ -3917,8 +4171,16 @@
                 scheduleObserverWork();
             }
 
+            if (styleRemoved) ensureManagedStylesAttached();
             if (changed) scheduleUpdate();
         });
+
+        /* adoptedStyleSheets の上書きは検知できないため、低頻度で確認する */
+        if (!styleWatchTimer) {
+            styleWatchTimer = setInterval(function () {
+                if (!document.hidden) ensureManagedStylesAttached();
+            }, STYLE_WATCH_INTERVAL);
+        }
 
         observer.observe(document.documentElement, {
             childList: true,
@@ -3931,15 +4193,15 @@
     }
 
     function updateFilterPanel() {
-        setStatusText('sab-domain-status', filterStatus.domain);
-        setStatusText('sab-easylist-status', filterStatus.easyList);
-        setStatusText('sab-privacy-status', filterStatus.privacy);
-        setStatusText('sab-rule-stats', filterStatus.ruleStats);
-        setStatusText('sab-applied-css', filterStatus.appliedCss);
-        setStatusText('sab-privacy-css', filterStatus.privacyCss);
-        setStatusText('sab-site-css', filterStatus.siteCss);
-        setStatusText('sab-element-count', filterStatus.elementCount);
-        setStatusText('sab-network-status', filterStatus.network);
+        setStatusText('mac-domain-status', filterStatus.domain);
+        setStatusText('mac-easylist-status', filterStatus.easyList);
+        setStatusText('mac-privacy-status', filterStatus.privacy);
+        setStatusText('mac-rule-stats', filterStatus.ruleStats);
+        setStatusText('mac-applied-css', filterStatus.appliedCss);
+        setStatusText('mac-privacy-css', filterStatus.privacyCss);
+        setStatusText('mac-site-css', filterStatus.siteCss);
+        setStatusText('mac-element-count', filterStatus.elementCount);
+        setStatusText('mac-network-status', filterStatus.network);
     }
 
     /* ===== フィルターリストのキャッシュ（IndexedDB） =====
@@ -3947,7 +4209,7 @@
      * あるため IndexedDB を使用する。使えない環境では従来どおり毎回取得する。
      */
 
-    var FILTER_CACHE_DB = 'sab-filter-cache';
+    var FILTER_CACHE_DB = 'mac-filter-cache';
     var FILTER_CACHE_STORE = 'lists';
     var FILTER_CACHE_TTL = 24 * 60 * 60 * 1000;
     var FILTER_CACHE_TIMEOUT = 1500;
@@ -4187,9 +4449,9 @@
             easyListNetworkRules = [];
             easyListNetworkExceptions = [];
 
-            setPanelStatus('easyList', 'sab-easylist-status', 'エラー');
-            setPanelStatus('ruleStats', 'sab-rule-stats', 'エラー');
-            setPanelStatus('appliedCss', 'sab-applied-css', 'エラー');
+            setPanelStatus('easyList', 'mac-easylist-status', 'エラー');
+            setPanelStatus('ruleStats', 'mac-rule-stats', 'エラー');
+            setPanelStatus('appliedCss', 'mac-applied-css', 'エラー');
 
             finish();
         }
@@ -4198,9 +4460,9 @@
             easyListParsed = false;
             easyListCssInstalled = false;
 
-            setPanelStatus('easyList', 'sab-easylist-status', '取得失敗' + sourceNote);
-            setPanelStatus('ruleStats', 'sab-rule-stats', '対象なし');
-            setPanelStatus('appliedCss', 'sab-applied-css', '未適用');
+            setPanelStatus('easyList', 'mac-easylist-status', '取得失敗' + sourceNote);
+            setPanelStatus('ruleStats', 'mac-rule-stats', '対象なし');
+            setPanelStatus('appliedCss', 'mac-applied-css', '未適用');
 
             networkStats._easyListUnsupported = 0;
             easyListNetworkRules = [];
@@ -4213,10 +4475,10 @@
         try {
             setPanelStatus(
                 'easyList',
-                'sab-easylist-status',
+                'mac-easylist-status',
                 '取得成功（' + easyListText.length + '文字' + sourceNote + '）'
             );
-            setPanelStatus('ruleStats', 'sab-rule-stats', '解析中...');
+            setPanelStatus('ruleStats', 'mac-rule-stats', '解析中...');
 
             parseFilterListBundleAsync(
                 easyListText,
@@ -4237,7 +4499,7 @@
 
                         setPanelStatus(
                             'ruleStats',
-                            'sab-rule-stats',
+                            'mac-rule-stats',
                             'CSS ' + parsed.cssCount +
                             ' / 対象 ' + parsed.matchedCssCount +
                             ' / 例外 ' + parsed.exceptionCount +
@@ -4248,15 +4510,15 @@
 
                         easyListCssInstalled =
                             appliedCount > 0 &&
-                            !!document.getElementById(easyListStyleId);
+                            isManagedStyleEffective(easyListStyleId);
 
-                        setPanelStatus('appliedCss', 'sab-applied-css', appliedCount + '件');
+                        setPanelStatus('appliedCss', 'mac-applied-css', appliedCount + '件');
 
                         filterStatus.ruleStats +=
                             ' / 優先 ' + parsed.specificCount +
                             ' / 共通 ' + parsed.generalCount;
 
-                        setStatusText('sab-rule-stats', filterStatus.ruleStats);
+                        setStatusText('mac-rule-stats', filterStatus.ruleStats);
 
                         easyListNetworkRules = easyNetwork.rules;
                         easyListNetworkExceptions = easyNetwork.exceptionRules;
@@ -4293,8 +4555,8 @@
             privacyNetworkExceptions = [];
             networkStats._privacyUnsupported = 0;
 
-            setPanelStatus('privacy', 'sab-privacy-status', 'エラー');
-            setPanelStatus('privacyCss', 'sab-privacy-css', 'エラー');
+            setPanelStatus('privacy', 'mac-privacy-status', 'エラー');
+            setPanelStatus('privacyCss', 'mac-privacy-css', 'エラー');
 
             finish();
         }
@@ -4308,8 +4570,8 @@
             privacyNetworkExceptions = [];
             networkStats._privacyUnsupported = 0;
 
-            setPanelStatus('privacy', 'sab-privacy-status', '取得失敗' + sourceNote);
-            setPanelStatus('privacyCss', 'sab-privacy-css', '未適用');
+            setPanelStatus('privacy', 'mac-privacy-status', '取得失敗' + sourceNote);
+            setPanelStatus('privacyCss', 'mac-privacy-css', '未適用');
 
             finish();
             return;
@@ -4320,7 +4582,7 @@
 
             setPanelStatus(
                 'privacy',
-                'sab-privacy-status',
+                'mac-privacy-status',
                 '取得成功（' + easyPrivacyText.length + '文字' + sourceNote + '）'
             );
 
@@ -4343,7 +4605,7 @@
 
                         easyPrivacyCssInstalled =
                             privacyCount > 0 &&
-                            !!document.getElementById(privacyStyleId);
+                            isManagedStyleEffective(privacyStyleId);
 
                         privacyNetworkRules = privacyNetwork.rules;
                         privacyNetworkExceptions = privacyNetwork.exceptionRules;
@@ -4351,7 +4613,7 @@
 
                         easyPrivacyParsed = true;
 
-                        setPanelStatus('privacyCss', 'sab-privacy-css', privacyCount + '件');
+                        setPanelStatus('privacyCss', 'mac-privacy-css', privacyCount + '件');
                     } catch (e) {
                         onError();
                         return;
@@ -4370,8 +4632,8 @@
         installNetworkHooks();
         updateNetworkStatus();
 
-        setPanelStatus('siteCss', 'sab-site-css', siteAppliedCount + '件');
-        setPanelStatus('elementCount', 'sab-element-count', '診断は手動更新');
+        setPanelStatus('siteCss', 'mac-site-css', siteAppliedCount + '件');
+        setPanelStatus('elementCount', 'mac-element-count', '診断は手動更新');
 
         updateFilterPanel();
     }
@@ -4382,13 +4644,13 @@
 
         resetNetworkRuleDiagnostics();
 
-        setPanelStatus('easyList', 'sab-easylist-status', '取得中...');
-        setPanelStatus('privacy', 'sab-privacy-status', '取得中...');
-        setPanelStatus('ruleStats', 'sab-rule-stats', '解析中...');
-        setPanelStatus('appliedCss', 'sab-applied-css', '適用中...');
-        setPanelStatus('privacyCss', 'sab-privacy-css', '適用中...');
-        setPanelStatus('siteCss', 'sab-site-css', siteAppliedCount + '件');
-        setPanelStatus('elementCount', 'sab-element-count', '診断は手動更新');
+        setPanelStatus('easyList', 'mac-easylist-status', '取得中...');
+        setPanelStatus('privacy', 'mac-privacy-status', '取得中...');
+        setPanelStatus('ruleStats', 'mac-rule-stats', '解析中...');
+        setPanelStatus('appliedCss', 'mac-applied-css', '適用中...');
+        setPanelStatus('privacyCss', 'mac-privacy-css', '適用中...');
+        setPanelStatus('siteCss', 'mac-site-css', siteAppliedCount + '件');
+        setPanelStatus('elementCount', 'mac-element-count', '診断は手動更新');
 
         var currentHost = getCurrentHost();
         var EASYLIST_URL = 'https://easylist.to/easylist/easylist.txt';
@@ -4453,24 +4715,24 @@
 
         panel.innerHTML =
             '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">' +
-            '⚙ Simple AD Blocker v' + VERSION + '</div>' +
+            '⚙ MyAdCleaner v' + VERSION + '</div>' +
             '<div>状態：<span style="color:#4caf50;">UI動作中</span></div>' +
-            '<div>適用範囲：<span id="sab-domain-status">全サイト共通</span></div>' +
-            '<div>EasyList：<span id="sab-easylist-status">未取得</span></div>' +
-            '<div>EasyPrivacy：<span id="sab-privacy-status">未取得</span></div>' +
-            '<div>EasyList CSS：<span id="sab-applied-css">未適用</span></div>' +
-            '<div>EasyPrivacy CSS：<span id="sab-privacy-css">未適用</span></div>' +
-            '<div>サイト専用CSS：<span id="sab-site-css">未適用</span></div>' +
-            '<div>ルール解析：<span id="sab-rule-stats">未解析</span></div>' +
-            '<div>広告検出：<span id="sab-element-count">未集計</span></div>' +
+            '<div>適用範囲：<span id="mac-domain-status">全サイト共通</span></div>' +
+            '<div>EasyList：<span id="mac-easylist-status">未取得</span></div>' +
+            '<div>EasyPrivacy：<span id="mac-privacy-status">未取得</span></div>' +
+            '<div>EasyList CSS：<span id="mac-applied-css">未適用</span></div>' +
+            '<div>EasyPrivacy CSS：<span id="mac-privacy-css">未適用</span></div>' +
+            '<div>サイト専用CSS：<span id="mac-site-css">未適用</span></div>' +
+            '<div>ルール解析：<span id="mac-rule-stats">未解析</span></div>' +
+            '<div>広告検出：<span id="mac-element-count">未集計</span></div>' +
 
             '<div style="margin-top:8px;padding:8px;background:#303134;border-radius:6px;">' +
             '<div style="font-weight:bold;">通信ルール</div>' +
-            '<div id="sab-network-status">未解析</div>' +
-            '<div id="sab-network-detail" style="font-size:11px;color:#cccccc;">判定 0 / 例外 0 / fetch 0 / XHR 0 / 要素 0 / Beacon 0</div>' +
+            '<div id="mac-network-status">未解析</div>' +
+            '<div id="mac-network-detail" style="font-size:11px;color:#cccccc;">判定 0 / 例外 0 / fetch 0 / XHR 0 / 要素 0 / Beacon 0</div>' +
             '<div style="font-size:10px;color:#bbbbbb;margin-top:4px;">fetch・XHR・動的に追加される要素・sendBeaconが対象です。</div>' +
-            '<div style="margin-top:6px;">要素遮断（このサイト）：<span id="sab-element-block-status">ON</span> ' +
-            '<button type="button" id="sab-element-block-toggle" style="display:inline-block;padding:4px 9px;margin-left:4px;background:#8d6e00;color:#ffffff;border:0;border-radius:5px;font-size:11px;cursor:pointer;">OFFにする</button></div>' +
+            '<div style="margin-top:6px;">要素遮断（このサイト）：<span id="mac-element-block-status">ON</span> ' +
+            '<button type="button" id="mac-element-block-toggle" style="display:inline-block;padding:4px 9px;margin-left:4px;background:#8d6e00;color:#ffffff;border:0;border-radius:5px;font-size:11px;cursor:pointer;">OFFにする</button></div>' +
             '<div style="font-size:10px;color:#bbbbbb;margin-top:4px;">表示が崩れるときはOFFにしてください。設定はこのサイトだけに保存され、すでに除去した要素は再読み込みで元に戻ります。</div>' +
             '</div>' +
 
@@ -4478,12 +4740,12 @@
             '<div style="font-weight:bold;margin-bottom:6px;">POST・除外ドメイン条件テスト</div>' +
             '<div style="font-size:11px;color:#bbbbbb;margin-bottom:8px;">実際の通信を行わず、内部の条件判定処理を検証します。</div>' +
             '<div style="margin-bottom:8px;">' +
-            '<button type="button" id="sab-condition-test-run" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">条件テストを実行</button>' +
-            '<button type="button" id="sab-condition-test-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">結果をコピー</button>' +
+            '<button type="button" id="mac-condition-test-run" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">条件テストを実行</button>' +
+            '<button type="button" id="mac-condition-test-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">結果をコピー</button>' +
             '</div>' +
-            '<div id="sab-condition-test-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">条件テストは未実行です。</div>' +
-            '<div id="sab-condition-test-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">コピー未実行</div>' +
-            '<textarea id="sab-condition-test-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:260px;min-height:160px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
+            '<div id="mac-condition-test-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">条件テストは未実行です。</div>' +
+            '<div id="mac-condition-test-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">コピー未実行</div>' +
+            '<textarea id="mac-condition-test-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:260px;min-height:160px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
             '<div style="font-size:10px;color:#bbbbbb;margin-top:6px;">※POST／GET条件とページ側ホストのドメイン条件を検証します。実通信の遮断テストではありません。</div>' +
             '</div>' +
 
@@ -4492,12 +4754,12 @@
             '<div style="font-weight:bold;margin-bottom:6px;">fetch通信遮断テスト</div>' +
             '<div style="font-size:11px;color:#bbbbbb;margin-bottom:8px;">外部通信を行わず、fetchフック経由でPOST／GETの遮断・許可を検証します。</div>' +
             '<div style="margin-bottom:8px;">' +
-            '<button type="button" id="sab-fetch-test-run" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">fetchテストを実行</button>' +
-            '<button type="button" id="sab-fetch-test-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">結果をコピー</button>' +
+            '<button type="button" id="mac-fetch-test-run" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">fetchテストを実行</button>' +
+            '<button type="button" id="mac-fetch-test-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">結果をコピー</button>' +
             '</div>' +
-            '<div id="sab-fetch-test-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">fetchテストは未実行です。</div>' +
-            '<div id="sab-fetch-test-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">コピー未実行</div>' +
-            '<textarea id="sab-fetch-test-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:260px;min-height:160px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
+            '<div id="mac-fetch-test-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">fetchテストは未実行です。</div>' +
+            '<div id="mac-fetch-test-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">コピー未実行</div>' +
+            '<textarea id="mac-fetch-test-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:260px;min-height:160px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
             '<div style="font-size:10px;color:#bbbbbb;margin-top:6px;">※遮断判定は実際のfetchフックを経由します。許可通信はテスト用応答に置き換えます。</div>' +
             '</div>' +
 
@@ -4505,11 +4767,11 @@
             '<div style="font-weight:bold;margin-bottom:5px;">広告要素の詳細診断</div>' +
             '<div style="font-size:11px;color:#bbb;margin-bottom:7px;">診断は手動更新です。通常のページ表示中は全件検索しません。</div>' +
             '<div style="margin-bottom:8px;">' +
-            '<button type="button" id="sab-diagnostic-refresh" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">診断を更新</button>' +
-            '<button type="button" id="sab-diagnostic-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">診断結果をコピー</button>' +
+            '<button type="button" id="mac-diagnostic-refresh" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">診断を更新</button>' +
+            '<button type="button" id="mac-diagnostic-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">診断結果をコピー</button>' +
             '</div>' +
-            '<div id="sab-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;overflow-wrap:anywhere;">コピー未実行</div>' +
-            '<textarea id="sab-diagnostic-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:260px;min-height:160px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
+            '<div id="mac-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;overflow-wrap:anywhere;">コピー未実行</div>' +
+            '<textarea id="mac-diagnostic-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:260px;min-height:160px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
             '<div style="font-size:10px;color:#bbbbbb;margin-top:6px;">※広告候補は簡易推定です。</div>' +
             '</div>' +
 
@@ -4517,25 +4779,25 @@
             '<div style="font-weight:bold;margin-bottom:6px;">自己診断</div>' +
             '<div style="font-size:11px;color:#bbbbbb;margin-bottom:8px;">初期化・取得・CSS・通信ルール・監視状態を確認します。</div>' +
             '<div style="margin-bottom:8px;">' +
-            '<button type="button" id="sab-self-diagnostic-run" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">自己診断を実行</button>' +
-            '<button type="button" id="sab-self-diagnostic-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">結果をコピー</button>' +
+            '<button type="button" id="mac-self-diagnostic-run" style="display:inline-block;padding:7px 10px;margin-right:5px;background:#1565c0;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">自己診断を実行</button>' +
+            '<button type="button" id="mac-self-diagnostic-copy" style="display:inline-block;padding:7px 10px;background:#16833b;color:#ffffff;border:0;border-radius:5px;font-size:12px;cursor:pointer;">結果をコピー</button>' +
             '</div>' +
-            '<div id="sab-self-diagnostic-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">自己診断は未実行です。</div>' +
-            '<div id="sab-self-diagnostic-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">コピー未実行</div>' +
-            '<textarea id="sab-self-diagnostic-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:240px;min-height:150px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
+            '<div id="mac-self-diagnostic-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">自己診断は未実行です。</div>' +
+            '<div id="mac-self-diagnostic-copy-status" style="font-size:11px;color:#dddddd;margin-bottom:7px;">コピー未実行</div>' +
+            '<textarea id="mac-self-diagnostic-details" readonly spellcheck="false" autocapitalize="off" autocomplete="off" style="display:block;width:100%;height:240px;min-height:150px;box-sizing:border-box;padding:9px;margin:0;border:1px solid #aab0b6;border-radius:6px;background:#ffffff;color:#202124;-webkit-text-fill-color:#202124;font-family:monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;resize:vertical;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;touch-action:pan-y;pointer-events:auto;"></textarea>' +
             '<div style="font-size:10px;color:#bbbbbb;margin-top:6px;">※自己診断は内部状態の確認です。すべての通信遮断を保証するものではありません。</div>' +
             '</div>' +
 
             '<div style="margin-top:12px;text-align:right;">' +
-            '<span id="sab-close-button" style="display:inline-block;padding:5px 14px;background:#444;border-radius:6px;cursor:pointer;">閉じる</span></div>';
+            '<span id="mac-close-button" style="display:inline-block;padding:5px 14px;background:#444;border-radius:6px;cursor:pointer;">閉じる</span></div>';
 
         document.body.appendChild(panel);
 
         var textareas = [
-            document.getElementById('sab-diagnostic-details'),
-            document.getElementById('sab-self-diagnostic-details'),
-            document.getElementById('sab-condition-test-details'),
-            document.getElementById('sab-fetch-test-details')
+            document.getElementById('mac-diagnostic-details'),
+            document.getElementById('mac-self-diagnostic-details'),
+            document.getElementById('mac-condition-test-details'),
+            document.getElementById('mac-fetch-test-details')
         ];
 
         for (var i = 0; i < textareas.length; i++) {
@@ -4562,58 +4824,58 @@
         updateFilterPanel();
         updateElementBlockUi();
 
-        document.getElementById('sab-element-block-toggle').addEventListener(
+        document.getElementById('mac-element-block-toggle').addEventListener(
             'click',
             function () {
                 setElementBlockEnabled(!elementBlockEnabled);
             }
         );
 
-        document.getElementById('sab-close-button').addEventListener(
+        document.getElementById('mac-close-button').addEventListener(
             'click',
             function () {
                 panel.style.display = 'none';
             }
         );
 
-        document.getElementById('sab-diagnostic-refresh').addEventListener(
+        document.getElementById('mac-diagnostic-refresh').addEventListener(
             'click',
             function () {
                 updateElementCount();
             }
         );
 
-        document.getElementById('sab-diagnostic-copy').addEventListener(
+        document.getElementById('mac-diagnostic-copy').addEventListener(
             'click',
             copyDiagnosticText
         );
 
-        document.getElementById('sab-condition-test-run').addEventListener(
+        document.getElementById('mac-condition-test-run').addEventListener(
             'click',
             runConditionTests
         );
 
-        document.getElementById('sab-condition-test-copy').addEventListener(
+        document.getElementById('mac-condition-test-copy').addEventListener(
             'click',
             copyConditionTestText
         );
 
-        document.getElementById('sab-fetch-test-run').addEventListener(
+        document.getElementById('mac-fetch-test-run').addEventListener(
             'click',
             runFetchHookTests
         );
 
-        document.getElementById('sab-fetch-test-copy').addEventListener(
+        document.getElementById('mac-fetch-test-copy').addEventListener(
             'click',
             copyFetchTestText
         );
 
-        document.getElementById('sab-self-diagnostic-run').addEventListener(
+        document.getElementById('mac-self-diagnostic-run').addEventListener(
             'click',
             runSelfDiagnostic
         );
 
-        document.getElementById('sab-self-diagnostic-copy').addEventListener(
+        document.getElementById('mac-self-diagnostic-copy').addEventListener(
             'click',
             copySelfDiagnosticText
         );
@@ -4621,7 +4883,7 @@
         setDiagnosticText(lastDiagnosticText);
 
         var conditionOutput = document.getElementById(
-            'sab-condition-test-details'
+            'mac-condition-test-details'
         );
 
         if (conditionOutput) {
@@ -4629,7 +4891,7 @@
         }
 
         var fetchOutput = document.getElementById(
-            'sab-fetch-test-details'
+            'mac-fetch-test-details'
         );
 
         if (fetchOutput) {
