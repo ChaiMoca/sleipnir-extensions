@@ -1,18 +1,18 @@
 // ==UserScript==
-// @name        Simple AD Blocker - All Websites
+// @name        MyAdBlock
 // @namespace   custom.sleipnir
-// @author      Custom
-// @description 全サイト広告除去、EasyList・EasyPrivacy解析、通信遮断、広告診断
+// @author      666
+// @description 広告除去、EasyList・EasyPrivacy解析、通信遮断、広告診断
 // @include     http://*
 // @include     https://*
 // @require api
-// @version     1.9.8
+// @version     2.3.0
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    var VERSION = '1.9.8';
+    var VERSION = '2.3.0';
     var shieldId = 'sab-test-button';
     var panelId = 'sab-status-panel';
     var easyListStyleId = 'sab-applied-css-style';
@@ -27,6 +27,14 @@
     var filtersLoaded = false;
     var filtersLoadScheduled = false;
     var initialized = false;
+
+    /* iframe内ではUI表示・フィルター読込を行わない（トップフレームのみ動作） */
+    var isTopFrame = true;
+    try {
+        isTopFrame = (window.top === window.self);
+    } catch (e) {
+        isTopFrame = false;
+    }
     var observerStarted = false;
     var observer = null;
 
@@ -64,9 +72,43 @@
     var networkHooksInstalled = false;
     var fetchHookInstalled = false;
     var xhrHookInstalled = false;
+    var elementHooksInstalled = false;
+    var elementScanScheduled = false;
+
+    /* MutationObserver の作業キュー（追加ノードの検査を間引いて遅延実行する） */
+    var observerRoots = [];
+    var observerChecks = [];
+    var observerCheckIndex = 0;
+    var observerOverflow = false;
+    var observerWorkScheduled = false;
+    var OBSERVER_SLICE_MS = 8;
+    var OBSERVER_ROOT_LIMIT = 1500;
+
+    /* 検査済み要素の記録。ルールが変わったとき（epoch更新）だけ再検査する */
+    var elementCheckEpoch = 1;
+    var checkedElements = (typeof WeakMap === 'function') ? new WeakMap() : null;
+
+    /* 要素遮断のサイト別スイッチ（localStorageはオリジン単位なので、そのままサイト別になる） */
+    var ELEMENT_BLOCK_STORAGE_KEY = 'sab-element-block';
+    var elementBlockEnabled = true;
+
+    try {
+        if (
+            window.localStorage &&
+            window.localStorage.getItem(ELEMENT_BLOCK_STORAGE_KEY) === 'off'
+        ) {
+            elementBlockEnabled = false;
+        }
+    } catch (e) {}
+    var nativeElementSetAttribute = null;
+
+    /* 通信判定結果のキャッシュ（同一URLの再判定を省略） */
+    var blockResultCache = {};
+    var blockResultCacheSize = 0;
+    var BLOCK_RESULT_CACHE_MAX = 3000;
 
     /* fetchテスト用 */
-    var fetchTestMode = false;
+    var fetchTestSession = null;   /* テスト専用リクエストの識別用（外部に公開しない） */
     var fetchTestRunning = false;
 
     /* 通常のブロックルールと例外ルールを独立変数で管理 */
@@ -78,16 +120,14 @@
     var networkBlockRules = [];
     var networkExceptionRules = [];
 
-    var networkBlockRuleIndex = {};
-    var networkExceptionRuleIndex = {};
-    var networkGenericBlockRules = [];
-    var networkGenericExceptionRules = [];
+    var networkBlockBucket = createEmptyRuleBucket();
+    var networkExceptionBucket = createEmptyRuleBucket();
 
     var SUPPORTED_RESOURCE_TYPES = [
         'script', 'image', 'stylesheet',
         'xmlhttprequest', 'subdocument',
         'font', 'media', 'object',
-        'document', 'other'
+        'document', 'ping', 'other'
     ];
 
     var SUPPORTED_HTTP_METHODS = [
@@ -105,7 +145,9 @@
         exceptions: 0,
         checked: 0,
         fetchBlocked: 0,
-        xhrBlocked: 0
+        xhrBlocked: 0,
+        elementBlocked: 0,
+        beaconBlocked: 0
     };
 
     var networkRuleDiagnostics = {
@@ -276,6 +318,10 @@
 
         if (isGameWith) {
             addUnique(selectors, '[id*="ad_container"]');
+            addUnique(selectors, '[class*="c-rectangle-ad-placeholder"]');
+            addUnique(selectors, '[class*="c-rectangle-ad-wrap"]');
+            addUnique(selectors, '[class*="c-sp-leaderboard-ad"]');
+            addUnique(selectors, '.gdb-cta-banner-outer');
             addUnique(selectors, '[class~="floating-banner"]');
             addUnique(selectors, '.gtm-ga4-gdb-imp-event');
             addUnique(selectors, 'a.gdb-ad-footer-creative');
@@ -529,9 +575,8 @@
         if (!selector || typeof selector !== 'string') return false;
         if (selector.length > 100) return false;
 
-        return !(
+        var unsafe = (
             selector.indexOf(':-abp-') !== -1 ||
-            selector.indexOf(':has(') !== -1 ||
             selector.indexOf(':contains(') !== -1 ||
             selector.indexOf(':matches-css:') !== -1 ||
             selector.indexOf(':matches-css(') !== -1 ||
@@ -540,6 +585,25 @@
             selector.indexOf(';') !== -1 ||
             selector.indexOf('expression(') !== -1
         );
+
+        if (unsafe) return false;
+
+        /* :has() は実行環境が構文を解釈できる場合だけ許可する */
+        if (selector.indexOf(':has(') !== -1) {
+            return supportsSelectorSyntax(selector);
+        }
+
+        return true;
+    }
+
+    function supportsSelectorSyntax(selector) {
+        try {
+            return typeof CSS !== 'undefined' &&
+                typeof CSS.supports === 'function' &&
+                CSS.supports('selector(' + selector + ')');
+        } catch (e) {
+            return false;
+        }
     }
 
     function getSelectorPriority(selector, isSpecific) {
@@ -765,13 +829,33 @@
         }
     }
 
+    /*
+     * 正規表現は初回判定時に作る（null=未作成 / false=作成不可）。
+     * 作成済みが多すぎるとメモリを圧迫するため、上限を超えたら破棄して作り直す。
+     */
+    var compiledRegexRules = [];
+    var RULE_REGEX_CACHE_MAX = 1500;
+
     function ensureNetworkRuleRegex(rule) {
         if (!rule) return null;
-        if (rule.regexCompiled) return rule.regex;
 
-        rule.regexCompiled = true;
-        rule.regex = convertNetworkPattern(rule.pattern, rule.matchCase);
-        return rule.regex;
+        if (rule.regex !== null && typeof rule.regex !== 'undefined') {
+            return rule.regex || null;
+        }
+
+        if (compiledRegexRules.length >= RULE_REGEX_CACHE_MAX) {
+            for (var i = 0; i < compiledRegexRules.length; i++) {
+                compiledRegexRules[i].regex = null;
+            }
+            compiledRegexRules = [];
+        }
+
+        var compiled = convertNetworkPattern(rule.pattern, rule.matchCase);
+
+        rule.regex = compiled || false;
+        compiledRegexRules.push(rule);
+
+        return compiled || null;
     }
 
     /* HTTPメソッド正規化 */
@@ -904,6 +988,16 @@
 
             name = name.toLowerCase();
 
+            /* 別名の正規化 */
+            if (name === 'xhr') name = 'xmlhttprequest';
+            else if (name === 'css') name = 'stylesheet';
+            else if (name === 'frame') name = 'subdocument';
+
+            if (name === 'first-party' || name === '1p') {
+                result.thirdParty = negative;
+                continue;
+            }
+
             if (SUPPORTED_RESOURCE_TYPES.indexOf(name) !== -1) {
                 if (negative) addUnique(result.negativeTypes, name);
                 else addUnique(result.positiveTypes, name);
@@ -1011,6 +1105,17 @@
             key.indexOf('..') !== -1
         ) return '';
 
+        /*
+         * ホスト名の直後が「ラベル境界で終わらない」ルールは索引化しない。
+         *  - '*' が続く（例: ||ad*.example.com^ は ad1.example.com にも一致）
+         *  - 終端記号なしでパターンが終わる（例: ||example.com は
+         *    example.community にも一致する）
+         * これらは索引のキー（ホストの接尾ラベル列）では検索できないため
+         * generic 扱いにして取りこぼしを防ぐ。
+         */
+        var next = pattern.charAt(2 + key.length);
+        if (next === '' || next === '*') return '';
+
         return key;
     }
 
@@ -1056,16 +1161,14 @@
             return;
         }
 
+        /* 空配列を大量に保持しないよう、空のときは null にする */
         var rule = {
-            source: sourceName,
             pattern: pattern,
             regex: null,
-            regexCompiled: false,
-            exception: exception,
-            positiveTypes: options.positiveTypes,
-            negativeTypes: options.negativeTypes,
-            positiveMethods: options.positiveMethods,
-            negativeMethods: options.negativeMethods,
+            positiveTypes: options.positiveTypes.length ? options.positiveTypes : null,
+            negativeTypes: options.negativeTypes.length ? options.negativeTypes : null,
+            positiveMethods: options.positiveMethods.length ? options.positiveMethods : null,
+            negativeMethods: options.negativeMethods.length ? options.negativeMethods : null,
             domains: options.domains,
             thirdParty: options.thirdParty,
             matchCase: options.matchCase,
@@ -1085,109 +1188,191 @@
 
     /* コスメティック＋通信ルールを1パスで解析 */
 
-    function parseFilterListBundle(text, sourceName, targetHost, cssLimit) {
-        var cosmetic = {
-            cssCount: 0,
-            matchedCssCount: 0,
-            exceptionCount: 0,
-            matchedExceptionCount: 0,
-            specificCount: 0,
-            generalCount: 0,
-            selectors: []
+    function createBundleState(text, sourceName, targetHost, cssLimit) {
+        var state = {
+            sourceName: sourceName,
+            targetHost: targetHost,
+            cssLimit: cssLimit,
+            cosmetic: {
+                cssCount: 0,
+                matchedCssCount: 0,
+                exceptionCount: 0,
+                matchedExceptionCount: 0,
+                specificCount: 0,
+                generalCount: 0,
+                selectors: []
+            },
+            network: {
+                parsed: 0,
+                supported: 0,
+                unsupported: 0,
+                exceptions: 0,
+                rules: [],
+                exceptionRules: [],
+                unsupportedCategories: {}
+            },
+            lines: [],
+            index: 0,
+            exceptionMap: {},
+            specificMap: {},
+            generalMap: {},
+            specificSelectors: [],
+            generalSelectors: []
         };
 
-        var network = {
-            parsed: 0,
-            supported: 0,
-            unsupported: 0,
-            exceptions: 0,
-            rules: [],
-            exceptionRules: [],
-            unsupportedCategories: {}
-        };
-
-        if (typeof text !== 'string' || !text.length) {
-            return { cosmetic: cosmetic, network: network };
+        if (typeof text === 'string' && text.length) {
+            state.lines = text.split(/\r?\n/);
         }
 
-        var lines = text.split(/\r?\n/);
-        var exceptionMap = {};
-        var specificMap = {};
-        var generalMap = {};
-        var specificSelectors = [];
-        var generalSelectors = [];
+        return state;
+    }
 
-        var i, line, markerIndex, domainPart, selectorPart;
+    function processBundleLine(state, rawLine) {
+        var cosmetic = state.cosmetic;
+        var line = String(rawLine).trim();
+        var markerIndex, domainPart, selectorPart;
 
-        for (i = 0; i < lines.length; i++) {
-            line = lines[i].trim();
-            if (!line || line.charAt(0) === '!' || line.charAt(0) === '[') {
-                continue;
+        if (!line || line.charAt(0) === '!' || line.charAt(0) === '[') {
+            return;
+        }
+
+        markerIndex = line.indexOf('#@#');
+        if (markerIndex !== -1) {
+            cosmetic.exceptionCount++;
+            domainPart = line.substring(0, markerIndex);
+            selectorPart = line.substring(markerIndex + 3).trim();
+
+            if (selectorPart && isDomainMatchedSimple(domainPart, state.targetHost)) {
+                state.exceptionMap['$' + selectorPart] = true;
+                cosmetic.matchedExceptionCount++;
             }
+            return;
+        }
 
-            markerIndex = line.indexOf('#@#');
-            if (markerIndex !== -1) {
-                cosmetic.exceptionCount++;
-                domainPart = line.substring(0, markerIndex);
-                selectorPart = line.substring(markerIndex + 3).trim();
+        markerIndex = line.indexOf('##');
+        if (markerIndex !== -1) {
+            cosmetic.cssCount++;
+            domainPart = line.substring(0, markerIndex);
+            selectorPart = line.substring(markerIndex + 2).trim();
 
-                if (selectorPart && isDomainMatchedSimple(domainPart, targetHost)) {
-                    exceptionMap['$' + selectorPart] = true;
-                    cosmetic.matchedExceptionCount++;
-                }
-                continue;
-            }
-
-            markerIndex = line.indexOf('##');
-            if (markerIndex !== -1) {
-                cosmetic.cssCount++;
-                domainPart = line.substring(0, markerIndex);
-                selectorPart = line.substring(markerIndex + 2).trim();
-
-                if (selectorPart && isDomainMatchedSimple(domainPart, targetHost)) {
-                    cosmetic.matchedCssCount++;
-                    if (isSafeSelector(selectorPart)) {
-                        if (hasPositiveDomainMatch(domainPart, targetHost)) {
-                            if (!specificMap['$' + selectorPart]) {
-                                specificMap['$' + selectorPart] = true;
-                                specificSelectors.push(selectorPart);
-                            }
-                        } else if (!generalMap['$' + selectorPart]) {
-                            generalMap['$' + selectorPart] = true;
-                            generalSelectors.push(selectorPart);
+            if (selectorPart && isDomainMatchedSimple(domainPart, state.targetHost)) {
+                cosmetic.matchedCssCount++;
+                if (isSafeSelector(selectorPart)) {
+                    if (hasPositiveDomainMatch(domainPart, state.targetHost)) {
+                        if (!state.specificMap['$' + selectorPart]) {
+                            state.specificMap['$' + selectorPart] = true;
+                            state.specificSelectors.push(selectorPart);
                         }
+                    } else if (!state.generalMap['$' + selectorPart]) {
+                        state.generalMap['$' + selectorPart] = true;
+                        state.generalSelectors.push(selectorPart);
                     }
                 }
-                continue;
             }
-
-            if (
-                line.indexOf('#?#') !== -1 ||
-                line.indexOf('#$#') !== -1
-            ) {
-                continue;
-            }
-
-            parseNetworkRuleLine(line, line, sourceName, network);
+            return;
         }
 
+        if (
+            line.indexOf('#?#') !== -1 ||
+            line.indexOf('#$#') !== -1
+        ) {
+            return;
+        }
+
+        parseNetworkRuleLine(line, line, state.sourceName, state.network);
+    }
+
+    function finishBundle(state) {
         var finalized = finalizeCosmeticSelectors(
-            exceptionMap,
-            specificMap,
-            generalMap,
-            specificSelectors,
-            generalSelectors,
-            cssLimit
+            state.exceptionMap,
+            state.specificMap,
+            state.generalMap,
+            state.specificSelectors,
+            state.generalSelectors,
+            state.cssLimit
         );
 
-        cosmetic.selectors = finalized.selectors;
-        cosmetic.specificCount = finalized.specificCount;
-        cosmetic.generalCount = finalized.generalCount;
+        state.cosmetic.selectors = finalized.selectors;
+        state.cosmetic.specificCount = finalized.specificCount;
+        state.cosmetic.generalCount = finalized.generalCount;
 
         return {
-            cosmetic: cosmetic,
-            network: network
+            cosmetic: state.cosmetic,
+            network: state.network
         };
+    }
+
+    /* 同期版（テスト・小規模解析用） */
+    function parseFilterListBundle(text, sourceName, targetHost, cssLimit) {
+        var state = createBundleState(text, sourceName, targetHost, cssLimit);
+
+        for (var i = 0; i < state.lines.length; i++) {
+            processBundleLine(state, state.lines[i]);
+        }
+
+        return finishBundle(state);
+    }
+
+    /*
+     * 分割版：一定時間ごとに処理を手放し、ページ描画・操作を止めない。
+     * callback(bundle, error)
+     */
+    var BUNDLE_CHUNK_MS = 12;
+    var BUNDLE_CHUNK_GAP = 4;
+
+    function parseFilterListBundleAsync(text, sourceName, targetHost, cssLimit, callback) {
+        var state = null;
+        var setupError = null;
+
+        try {
+            state = createBundleState(text, sourceName, targetHost, cssLimit);
+        } catch (e) {
+            setupError = e;
+        }
+
+        if (!state) {
+            callback(null, setupError);
+            return;
+        }
+
+        function step() {
+            var started = new Date().getTime();
+            var result = null;
+            var error = null;
+            var finished = false;
+
+            try {
+                var lines = state.lines;
+
+                while (state.index < lines.length) {
+                    processBundleLine(state, lines[state.index++]);
+
+                    if (
+                        (state.index & 255) === 0 &&
+                        new Date().getTime() - started > BUNDLE_CHUNK_MS
+                    ) {
+                        break;
+                    }
+                }
+
+                if (state.index >= lines.length) {
+                    result = finishBundle(state);
+                    finished = true;
+                }
+            } catch (e) {
+                error = e;
+                finished = true;
+            }
+
+            if (!finished) {
+                setTimeout(step, BUNDLE_CHUNK_GAP);
+                return;
+            }
+
+            callback(result, error);
+        }
+
+        setTimeout(step, 0);
     }
 
     function parseNetworkRules(text, sourceName) {
@@ -1239,16 +1424,61 @@
         }
     }
 
+    /*
+     * サイト単位（eTLD+1 の簡易版）の判定。
+     * co.jp / ne.jp などの2階層サフィックスや、github.io のような
+     * 共有ホスティングのサフィックスを考慮する。
+     * 完全な Public Suffix List ではないため、未知のサフィックスは
+     * 末尾2ラベルで判定する。
+     */
+    var SECOND_LEVEL_LABELS = {
+        co: 1, com: 1, net: 1, org: 1, ne: 1, or: 1, ac: 1, go: 1,
+        gov: 1, edu: 1, ed: 1, gr: 1, lg: 1, ad: 1, mil: 1, ltd: 1,
+        plc: 1, nom: 1, gen: 1, sch: 1
+    };
+
+    var SHARED_HOSTING_SUFFIXES = {
+        'github.io': 1, 'gitlab.io': 1, 'blogspot.com': 1,
+        'herokuapp.com': 1, 'appspot.com': 1, 'cloudfront.net': 1,
+        'amazonaws.com': 1, 'netlify.app': 1, 'vercel.app': 1,
+        'pages.dev': 1, 'workers.dev': 1, 'web.app': 1,
+        'firebaseapp.com': 1, 'azurewebsites.net': 1,
+        'fc2.com': 1, 'hatenablog.com': 1, 'livedoor.jp': 1
+    };
+
+    function getSiteKey(hostname) {
+        hostname = String(hostname || '').toLowerCase();
+        if (!hostname) return '';
+
+        /* IPv6 / IPv4 はそのまま */
+        if (hostname.indexOf(':') !== -1) return hostname;
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return hostname;
+
+        var parts = hostname.split('.');
+        var n = parts.length;
+
+        if (n <= 2) return hostname;
+
+        var lastTwo = parts[n - 2] + '.' + parts[n - 1];
+
+        if (SHARED_HOSTING_SUFFIXES[lastTwo] === 1) {
+            return parts.slice(n - 3).join('.');
+        }
+
+        if (parts[n - 1].length === 2 && SECOND_LEVEL_LABELS[parts[n - 2]] === 1) {
+            return parts.slice(n - 3).join('.');
+        }
+
+        return lastTwo;
+    }
+
     function isThirdPartyRequest(requestHost) {
         var initiatorHost = host || getCurrentHost();
 
         if (!requestHost || !initiatorHost) return false;
         if (requestHost === initiatorHost) return false;
 
-        if (hostMatchesDomain(requestHost, initiatorHost)) return false;
-        if (hostMatchesDomain(initiatorHost, requestHost)) return false;
-
-        return true;
+        return getSiteKey(requestHost) !== getSiteKey(initiatorHost);
     }
 
     function isResourceTypeAllowed(rule, resourceType) {
@@ -1333,7 +1563,6 @@
         function makeTestRule(options) {
             return {
                 regex: /test-endpoint/,
-                regexCompiled: true,
                 positiveTypes: options.positiveTypes || [],
                 negativeTypes: options.negativeTypes || [],
                 positiveMethods: options.positiveMethods || [],
@@ -1615,21 +1844,11 @@
 
         setStatusText('sab-fetch-test-status', 'テスト実行中...');
 
-        var savedBlockRules = networkBlockRules;
-        var savedExceptionRules = networkExceptionRules;
-        var savedBlockIndex = networkBlockRuleIndex;
-        var savedExceptionIndex = networkExceptionRuleIndex;
-        var savedGenericBlockRules = networkGenericBlockRules;
-        var savedGenericExceptionRules = networkGenericExceptionRules;
-        var savedFetchTestMode = fetchTestMode;
-
-        var savedStats = {};
-
-        for (var key in networkStats) {
-            if (Object.prototype.hasOwnProperty.call(networkStats, key)) {
-                savedStats[key] = networkStats[key];
-            }
-        }
+        /*
+         * テストは専用のルールセットとセッション印で完結させる。
+         * 通常ページのルール・索引・統計・fetch通信には一切触れない。
+         */
+        fetchTestSession = { ruleSet: null };
 
         var testUrl = 'https://fetch-test.invalid/sab-test';
         var restored = false;
@@ -1645,22 +1864,7 @@
             if (restored) return;
             restored = true;
 
-            networkBlockRules = savedBlockRules;
-            networkExceptionRules = savedExceptionRules;
-            networkBlockRuleIndex = savedBlockIndex;
-            networkExceptionRuleIndex = savedExceptionIndex;
-            networkGenericBlockRules = savedGenericBlockRules;
-            networkGenericExceptionRules = savedGenericExceptionRules;
-
-            for (var name in savedStats) {
-                if (Object.prototype.hasOwnProperty.call(savedStats, name)) {
-                    networkStats[name] = savedStats[name];
-                }
-            }
-
-            fetchTestMode = savedFetchTestMode;
-
-            updateNetworkStatus();
+            fetchTestSession = null;
         }
 
         function setTestRule(method) {
@@ -1676,10 +1880,12 @@
                 );
             }
 
-            networkBlockRules = parsed.rules;
-            networkExceptionRules = [];
-
-            rebuildNetworkRuleIndex();
+            if (fetchTestSession) {
+                fetchTestSession.ruleSet = {
+                    block: buildRuleBucket(parsed.rules),
+                    exception: buildRuleBucket([])
+                };
+            }
         }
 
         function runOneTest(name, method, expectedBlocked) {
@@ -1688,7 +1894,8 @@
 
                 try {
                     requestPromise = window.fetch(testUrl, {
-                        method: method
+                        method: method,
+                        __sabFetchTest: fetchTestSession
                     });
                 } catch (e) {
                     reject(e);
@@ -1763,6 +1970,7 @@
             lines.push('');
             lines.push('許可された通信はテスト用応答に置き換えています。');
             lines.push('実際の外部サーバーへの通信は行っていません。');
+            lines.push('通常ページのルール・通信・統計には影響していません。');
 
             restoreTestState();
 
@@ -1795,8 +2003,6 @@
                 runButton.textContent = 'fetchテストを実行';
             }
         }
-
-        fetchTestMode = true;
 
         var testPromise = Promise.resolve();
 
@@ -1889,66 +2095,238 @@
         );
     }
 
-    function addRuleToIndex(index, genericList, rule) {
-        if (!rule.hostKey) {
-            genericList.push(rule);
-            return;
+    /* ===== ルール索引（ホスト索引 + トークン索引 + 残余） =====
+     * 1. hostIndex  : ||host^ 形式のルールをホストの接尾ラベルで検索
+     * 2. tokenIndex : パターン中の「境界が確定した英数字トークン」で検索
+     * 3. residual   : 上記で索引化できないルール（全件走査）
+     * 索引は候補を絞るだけで、最終判定は必ず正規表現で行う。
+     */
+
+    function createEmptyRuleBucket() {
+        return { hostIndex: {}, tokenIndex: {}, residual: [] };
+    }
+
+    /*
+     * パターン中で、URL側でも必ず「英数字の連続の全体」として現れるトークンだけを返す。
+     * 前後が '*'・パターン端（アンカー無し）に接するものは、URL上で
+     * 前後に英数字が続き得るため除外する。
+     */
+    function extractSafeTokens(pattern) {
+        var lower = String(pattern || '').toLowerCase();
+        var re = /[a-z0-9]+/g;
+        var tokens = [];
+        var m, start, end, prev, next;
+
+        while ((m = re.exec(lower)) !== null) {
+            start = m.index;
+            end = start + m[0].length;
+            prev = start > 0 ? lower.charAt(start - 1) : '';
+            next = end < lower.length ? lower.charAt(end) : '';
+
+            if (prev === '' || prev === '*') continue;
+            if (next === '' || next === '*') continue;
+            if (m[0].length < 2) continue;
+
+            tokens.push(m[0]);
         }
 
-        if (!index[rule.hostKey]) index[rule.hostKey] = [];
-        index[rule.hostKey].push(rule);
+        return tokens;
+    }
+
+    function tokenizeUrl(url) {
+        var found = String(url || '').toLowerCase().match(/[a-z0-9]+/g);
+        if (!found) return [];
+
+        var seen = {};
+        var result = [];
+
+        for (var i = 0; i < found.length; i++) {
+            if (!seen['$' + found[i]]) {
+                seen['$' + found[i]] = true;
+                result.push(found[i]);
+            }
+        }
+
+        return result;
+    }
+
+    function buildRuleBucket(rules) {
+        var bucket = createEmptyRuleBucket();
+        var pending = [];
+        var frequency = {};
+        var i, j, rule, tokens, key;
+
+        for (i = 0; i < rules.length; i++) {
+            rule = rules[i];
+
+            if (rule.hostKey) {
+                if (!Object.prototype.hasOwnProperty.call(bucket.hostIndex, rule.hostKey)) {
+                    bucket.hostIndex[rule.hostKey] = [];
+                }
+                bucket.hostIndex[rule.hostKey].push(rule);
+                continue;
+            }
+
+            tokens = extractSafeTokens(rule.pattern);
+
+            if (!tokens.length) {
+                bucket.residual.push(rule);
+                continue;
+            }
+
+            pending.push({ rule: rule, tokens: tokens });
+
+            for (j = 0; j < tokens.length; j++) {
+                key = '$' + tokens[j];
+                frequency[key] = (frequency[key] || 0) + 1;
+            }
+        }
+
+        /* 出現頻度が最も低いトークンをキーにして、バケットの偏りを防ぐ */
+        for (i = 0; i < pending.length; i++) {
+            tokens = pending[i].tokens;
+
+            var best = tokens[0];
+            var bestScore = frequency['$' + best];
+
+            for (j = 1; j < tokens.length; j++) {
+                var score = frequency['$' + tokens[j]];
+
+                if (
+                    score < bestScore ||
+                    (score === bestScore && tokens[j].length > best.length)
+                ) {
+                    best = tokens[j];
+                    bestScore = score;
+                }
+            }
+
+            key = '$' + best;
+
+            if (!Object.prototype.hasOwnProperty.call(bucket.tokenIndex, key)) {
+                bucket.tokenIndex[key] = [];
+            }
+
+            bucket.tokenIndex[key].push(pending[i].rule);
+        }
+
+        return bucket;
     }
 
     function rebuildNetworkRuleIndex() {
-        networkBlockRuleIndex = {};
-        networkExceptionRuleIndex = {};
-        networkGenericBlockRules = [];
-        networkGenericExceptionRules = [];
+        clearBlockResultCache();
+        elementCheckEpoch++;
 
-        for (var i = 0; i < networkBlockRules.length; i++) {
-            addRuleToIndex(
-                networkBlockRuleIndex,
-                networkGenericBlockRules,
-                networkBlockRules[i]
-            );
-        }
-
-        for (i = 0; i < networkExceptionRules.length; i++) {
-            addRuleToIndex(
-                networkExceptionRuleIndex,
-                networkGenericExceptionRules,
-                networkExceptionRules[i]
-            );
-        }
+        networkBlockBucket = buildRuleBucket(networkBlockRules);
+        networkExceptionBucket = buildRuleBucket(networkExceptionRules);
     }
 
-    function collectCandidateRulesInto(targetList, requestHost, index, genericRules) {
+    function clearBlockResultCache() {
+        blockResultCache = {};
+        blockResultCacheSize = 0;
+    }
+
+    function findMatchingRule(bucket, requestUrl, requestHost, requestTokens, resourceType, requestMethod) {
+        if (!bucket) return null;
+
         var i, j, key, rules;
+        var hasOwn = Object.prototype.hasOwnProperty;
 
-        for (i = 0; i < genericRules.length; i++) {
-            targetList.push(genericRules[i]);
-        }
-
-        if (!requestHost) return targetList;
-
+        /* 1. ホスト索引 */
         var parts = requestHost.toLowerCase().split('.');
 
         for (i = 0; i < parts.length; i++) {
             key = parts.slice(i).join('.');
-            rules = index[key];
 
-            if (rules) {
-                for (j = 0; j < rules.length; j++) {
-                    targetList.push(rules[j]);
+            if (!hasOwn.call(bucket.hostIndex, key)) continue;
+
+            rules = bucket.hostIndex[key];
+
+            for (j = 0; j < rules.length; j++) {
+                if (doesNetworkRuleMatch(
+                    rules[j], requestUrl, requestHost,
+                    resourceType, requestMethod
+                )) {
+                    return rules[j];
                 }
             }
         }
 
-        return targetList;
+        /* 2. トークン索引 */
+        for (i = 0; i < requestTokens.length; i++) {
+            key = '$' + requestTokens[i];
+
+            if (!hasOwn.call(bucket.tokenIndex, key)) continue;
+
+            rules = bucket.tokenIndex[key];
+
+            for (j = 0; j < rules.length; j++) {
+                if (doesNetworkRuleMatch(
+                    rules[j], requestUrl, requestHost,
+                    resourceType, requestMethod
+                )) {
+                    return rules[j];
+                }
+            }
+        }
+
+        /* 3. 残余ルール */
+        rules = bucket.residual;
+
+        for (j = 0; j < rules.length; j++) {
+            if (doesNetworkRuleMatch(
+                rules[j], requestUrl, requestHost,
+                resourceType, requestMethod
+            )) {
+                return rules[j];
+            }
+        }
+
+        return null;
     }
 
-    function getCandidateRules(requestHost, index, genericRules) {
-        return collectCandidateRulesInto([], requestHost, index, genericRules);
+    function evaluateBlockDecision(blockBucket, exceptionBucket, requestUrl, requestHost, resourceType, requestMethod, countStats) {
+        var tokens = tokenizeUrl(requestUrl);
+
+        /* ブロックルールに一致しなければ、例外を調べる必要はない */
+        var blockRule = findMatchingRule(
+            blockBucket, requestUrl, requestHost,
+            tokens, resourceType, requestMethod
+        );
+
+        if (!blockRule) return false;
+
+        /* 一致した場合のみ例外ルールを評価（例外が優先） */
+        var exceptionRule = findMatchingRule(
+            exceptionBucket, requestUrl, requestHost,
+            tokens, resourceType, requestMethod
+        );
+
+        if (exceptionRule) {
+            if (countStats) networkStats.exceptions++;
+            return false;
+        }
+
+        if (countStats) networkStats.blocked++;
+        return true;
+    }
+
+    /* テスト用：指定ルールセットだけで判定する（統計・キャッシュ・通常ルールを使わない） */
+    function shouldBlockRequestWithRuleSet(requestUrl, resourceType, requestMethod, ruleSet) {
+        if (!requestUrl || !ruleSet) return false;
+
+        var requestHost = getHostFromUrl(requestUrl);
+        if (!requestHost) return false;
+
+        return evaluateBlockDecision(
+            ruleSet.block,
+            ruleSet.exception,
+            requestUrl,
+            requestHost,
+            normalizeResourceType(resourceType),
+            normalizeRequestMethod(requestMethod),
+            false
+        );
     }
 
     function shouldBlockRequest(requestUrl, resourceType, requestMethod) {
@@ -1959,53 +2337,38 @@
 
         networkStats.checked++;
 
+        var cacheKey = '$' + host + '|' + requestMethod + '|' +
+            normalizedType + '|' + requestUrl;
+        var cached = blockResultCache[cacheKey];
+
+        if (cached === 1) {
+            networkStats.blocked++;
+            return true;
+        }
+
+        if (cached === 0) return false;
+
         var requestHost = getHostFromUrl(requestUrl);
         if (!requestHost) return false;
 
-        /* 1. 例外ルールを最優先で評価 */
-        var exceptionCandidates = collectCandidateRulesInto(
-            [],
+        var decision = evaluateBlockDecision(
+            networkBlockBucket,
+            networkExceptionBucket,
+            requestUrl,
             requestHost,
-            networkExceptionRuleIndex,
-            networkGenericExceptionRules
+            normalizedType,
+            requestMethod,
+            true
         );
 
-        var i;
-        for (i = 0; i < exceptionCandidates.length; i++) {
-            if (doesNetworkRuleMatch(
-                exceptionCandidates[i],
-                requestUrl,
-                requestHost,
-                normalizedType,
-                requestMethod
-            )) {
-                networkStats.exceptions++;
-                return false;
-            }
+        if (blockResultCacheSize >= BLOCK_RESULT_CACHE_MAX) {
+            clearBlockResultCache();
         }
 
-        /* 2. 通常のブロックルールを評価 */
-        var blockCandidates = collectCandidateRulesInto(
-            [],
-            requestHost,
-            networkBlockRuleIndex,
-            networkGenericBlockRules
-        );
+        blockResultCache[cacheKey] = decision ? 1 : 0;
+        blockResultCacheSize++;
 
-        for (i = 0; i < blockCandidates.length; i++) {
-            if (doesNetworkRuleMatch(
-                blockCandidates[i],
-                requestUrl,
-                requestHost,
-                normalizedType,
-                requestMethod
-            )) {
-                networkStats.blocked++;
-                return true;
-            }
-        }
-
-        return false;
+        return decision;
     }
 
     function updateNetworkStatus() {
@@ -2024,7 +2387,9 @@
             '判定 ' + networkStats.checked +
             ' / 例外 ' + networkStats.exceptions +
             ' / fetch ' + networkStats.fetchBlocked +
-            ' / XHR ' + networkStats.xhrBlocked
+            ' / XHR ' + networkStats.xhrBlocked +
+            ' / 要素 ' + networkStats.elementBlocked +
+            ' / Beacon ' + networkStats.beaconBlocked
         );
     }
 
@@ -2047,6 +2412,18 @@
             var nativeFetch = window.fetch;
 
             var wrappedFetch = function (input, init) {
+                var testSession = null;
+
+                try {
+                    if (
+                        fetchTestSession &&
+                        init &&
+                        init.__sabFetchTest === fetchTestSession
+                    ) {
+                        testSession = fetchTestSession;
+                    }
+                } catch (e) {}
+
                 var requestUrl = '';
                 var requestMethod = 'GET';
                 var resourceType = 'xmlhttprequest';
@@ -2054,12 +2431,15 @@
                 try {
                     if (typeof input === 'string') {
                         requestUrl = input;
-                    } else if (input && input.url) {
+                    } else if (input && typeof input.url === 'string' && input.url) {
                         requestUrl = input.url;
 
                         if (input.method) {
                             requestMethod = input.method;
                         }
+                    } else if (input !== null && typeof input !== 'undefined') {
+                        /* URLオブジェクト等は fetch の仕様と同じく文字列化して判定する */
+                        requestUrl = String(input);
                     }
 
                     if (init && init.method) {
@@ -2071,6 +2451,24 @@
 
                 requestUrl = resolveRequestUrl(requestUrl);
                 requestMethod = normalizeRequestMethod(requestMethod);
+
+                /* テスト専用リクエスト：専用ルールで判定し、実通信も統計も使わない */
+                if (testSession) {
+                    if (shouldBlockRequestWithRuleSet(
+                        requestUrl,
+                        resourceType,
+                        requestMethod,
+                        testSession.ruleSet
+                    )) {
+                        return Promise.reject(
+                            new TypeError('Simple AD Blocker: blocked by filter')
+                        );
+                    }
+
+                    return Promise.resolve({
+                        __sabFetchTestAllowed: true
+                    });
+                }
 
                 if (
                     requestUrl &&
@@ -2088,17 +2486,6 @@
                     );
                 }
 
-                /*
-                 * テストモードでは許可された通信を模擬応答に置き換える。
-                 * この分岐は通常の遮断判定より後にあるため、
-                 * 遮断対象は通常どおり拒否される。
-                 */
-                if (fetchTestMode) {
-                    return Promise.resolve({
-                        __sabFetchTestAllowed: true
-                    });
-                }
-
                 return nativeFetch.apply(this, arguments);
             };
 
@@ -2109,6 +2496,57 @@
             fetchHookInstalled = false;
             return false;
         }
+    }
+
+    /*
+     * 遮断したXHRを「通信失敗」として扱う。
+     * send() を呼ばないだけでは readystatechange / error / loadend が
+     * 一度も発火せず、ページ側が待ち続けるため、失敗状態を模擬する。
+     */
+    function fireXhrEvent(xhr, type) {
+        try {
+            var ev;
+
+            if (type !== 'readystatechange' && typeof ProgressEvent === 'function') {
+                ev = new ProgressEvent(type);
+            } else {
+                ev = new Event(type);
+            }
+
+            xhr.dispatchEvent(ev);
+        } catch (e) {}
+    }
+
+    function failBlockedXhr(xhr) {
+        try {
+            Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+            Object.defineProperty(xhr, 'status', { value: 0, configurable: true });
+            Object.defineProperty(xhr, 'statusText', { value: '', configurable: true });
+        } catch (e) {}
+
+        /*
+         * 世代番号：open() / abort() / 再度の遮断で番号が進む。
+         * 予約したイベントは、世代が変わっていたら（＝同じXHRが再利用された）
+         * 発火せず捨てる。これにより、新しい正当な通信へ偽の
+         * error / loadend が届くのを防ぐ。
+         */
+        var generation = (xhr.__sabXhrGen = (xhr.__sabXhrGen || 0) + 1);
+        var types = ['readystatechange', 'error', 'loadend'];
+
+        setTimeout(function () {
+            for (var i = 0; i < types.length; i++) {
+                /* ハンドラ内で open() し直された場合も、残りのイベントは止める */
+                if (xhr.__sabXhrGen !== generation || !xhr.__sabBlocked) return;
+                fireXhrEvent(xhr, types[i]);
+            }
+        }, 0);
+    }
+
+    /* 同じXHRオブジェクトを open() し直したとき、模擬した状態を取り除く */
+    function clearBlockedXhrState(xhr) {
+        try { delete xhr.readyState; } catch (e) {}
+        try { delete xhr.status; } catch (e) {}
+        try { delete xhr.statusText; } catch (e) {}
     }
 
     function installXhrHook() {
@@ -2131,9 +2569,26 @@
                 this.__sabResourceType = normalizeResourceType(
                     this.__sabResourceType || 'xmlhttprequest'
                 );
+                this.__sabXhrGen = (this.__sabXhrGen || 0) + 1;
+                if (this.__sabBlocked) clearBlockedXhrState(this);
                 this.__sabBlocked = false;
                 return nativeOpen.apply(this, arguments);
             };
+
+            /* 遮断後に abort() された場合、予約済みイベントを取り消す */
+            var nativeAbort = prototype.abort;
+
+            if (typeof nativeAbort === 'function') {
+                prototype.abort = function () {
+                    if (this.__sabBlocked) {
+                        this.__sabXhrGen = (this.__sabXhrGen || 0) + 1;
+                        this.__sabBlocked = false;
+                        clearBlockedXhrState(this);
+                    }
+
+                    return nativeAbort.apply(this, arguments);
+                };
+            }
 
             prototype.send = function () {
                 var requestUrl = this.__sabRequestUrl || '';
@@ -2151,9 +2606,7 @@
                     this.__sabBlocked = true;
                     networkStats.xhrBlocked++;
 
-                    try {
-                        this.abort();
-                    } catch (e) {}
+                    failBlockedXhr(this);
 
                     scheduleNetworkStatusUpdate();
                     return;
@@ -2173,10 +2626,601 @@
         }
     }
 
+    /* ===== 要素（script / img / iframe 等）の読み込み遮断 =====
+     * 動的に生成される要素は src 設定の時点で止める（読込開始前）。
+     * HTMLに最初から書かれた要素や innerHTML 経由の要素は、
+     * MutationObserver による事後除去になる（読込開始を防げない場合がある）。
+     */
+
+    var ELEMENT_SCAN_SELECTOR =
+        'script[src],img[src],iframe[src],frame[src],embed[src],' +
+        'object[data],video[src],audio[src],source[src],track[src],link[href],' +
+        'img[srcset],source[srcset]';
+
+    function getElementRequestType(el, attr) {
+        if (!el || el.nodeType !== 1) return '';
+
+        var tag = String(el.localName || el.tagName || '').toLowerCase();
+
+        if (attr === 'srcset') {
+            /* srcset を持つのは img と picture 内の source のみ（どちらも画像） */
+            return (tag === 'img' || tag === 'source') ? 'image' : '';
+        }
+
+        if (attr === 'src') {
+            if (tag === 'script') return 'script';
+            if (tag === 'img') return 'image';
+            if (tag === 'iframe' || tag === 'frame') return 'subdocument';
+            if (tag === 'embed') return 'object';
+            if (tag === 'video' || tag === 'audio' || tag === 'track') return 'media';
+
+            if (tag === 'source') {
+                var parent = el.parentNode;
+                var parentTag = parent && parent.localName ?
+                    String(parent.localName).toLowerCase() : '';
+                return parentTag === 'picture' ? 'image' : 'media';
+            }
+
+            return '';
+        }
+
+        if (attr === 'href' && tag === 'link') {
+            var rel = '';
+            try { rel = String(el.getAttribute('rel') || '').toLowerCase(); } catch (e) {}
+            return rel.indexOf('stylesheet') !== -1 ? 'stylesheet' : '';
+        }
+
+        if (attr === 'data' && tag === 'object') return 'object';
+
+        return '';
+    }
+
+    function shouldBlockElementUrl(value, type) {
+        if (!elementBlockEnabled) return false;
+        if (!type || value === null || typeof value === 'undefined') return false;
+
+        var raw = String(value);
+        if (!raw) return false;
+        if (/^\s*(data|blob|javascript|about):/i.test(raw)) return false;
+
+        var url = resolveRequestUrl(raw);
+        if (!/^https?:\/\//i.test(url)) return false;
+
+        return shouldBlockRequest(url, type, 'GET');
+    }
+
+    /*
+     * srcset の候補URLを取り出す（HTML仕様の解析手順の簡略版）。
+     *  - URLは空白までの連続。末尾のカンマは候補の区切り
+     *  - URL中のカンマ（例: data:image/png;base64,xxx）はそのまま保持
+     *  - 記述子（1x / 100w）は括弧外のカンマまで読み飛ばす
+     */
+    function parseSrcsetUrls(value) {
+        var s = String(value);
+        var n = s.length;
+        var urls = [];
+        var i = 0;
+        var start, url, depth, c;
+
+        while (i < n && urls.length < 50) {
+            while (i < n && /[\s,]/.test(s.charAt(i))) i++;
+            if (i >= n) break;
+
+            start = i;
+            while (i < n && !/\s/.test(s.charAt(i))) i++;
+            url = s.substring(start, i);
+
+            if (/,$/.test(url)) {
+                url = url.replace(/,+$/, '');
+            } else {
+                depth = 0;
+
+                while (i < n) {
+                    c = s.charAt(i);
+
+                    if (c === '(') {
+                        depth++;
+                    } else if (c === ')' && depth > 0) {
+                        depth--;
+                    } else if (c === ',' && depth === 0) {
+                        i++;
+                        break;
+                    }
+
+                    i++;
+                }
+            }
+
+            if (url) urls.push(url);
+        }
+
+        return urls;
+    }
+
+    /* 候補のうち1つでも遮断対象なら、ブラウザが選び得るので全体を遮断する */
+    function shouldBlockSrcsetValue(value, type) {
+        if (!elementBlockEnabled || !type) return false;
+        if (value === null || typeof value === 'undefined') return false;
+
+        var raw = String(value);
+        if (!raw || raw.length > 8192) return false;
+
+        var urls = parseSrcsetUrls(raw);
+
+        for (var i = 0; i < urls.length; i++) {
+            if (shouldBlockElementUrl(urls[i], type)) return true;
+        }
+
+        return false;
+    }
+
+    /* srcset だけを止める。代わりの src があれば画像は表示し続ける */
+    function neutralizeBlockedSrcset(el) {
+        networkStats.elementBlocked++;
+        scheduleNetworkStatusUpdate();
+
+        try {
+            (nativeElementSetAttribute || el.setAttribute)
+                .call(el, 'data-sab-blocked-srcset', '1');
+        } catch (e) {}
+
+        var tag = String(el.localName || '').toLowerCase();
+        var hasSrc = false;
+
+        try { hasSrc = !!el.getAttribute('src'); } catch (e) {}
+
+        if (tag === 'img' && !hasSrc) {
+            try { el.style.setProperty('display', 'none', 'important'); } catch (e) {}
+
+            setTimeout(function () {
+                try { el.dispatchEvent(new Event('error')); } catch (e) {}
+            }, 0);
+        }
+    }
+
+    function markElementBlocked(el) {
+        try {
+            (nativeElementSetAttribute || el.setAttribute)
+                .call(el, 'data-sab-blocked', '1');
+        } catch (e) {}
+    }
+
+    /* 設定時点の遮断：srcを設定せず、読込失敗として通知する */
+    function neutralizeBlockedElement(el, type) {
+        networkStats.elementBlocked++;
+        scheduleNetworkStatusUpdate();
+
+        markElementBlocked(el);
+
+        try {
+            if (type === 'image' || type === 'subdocument' ||
+                type === 'object' || type === 'media') {
+                el.style.setProperty('display', 'none', 'important');
+            }
+        } catch (e) {}
+
+        if (type === 'script' || type === 'image' ||
+            type === 'stylesheet' || type === 'media') {
+            setTimeout(function () {
+                try { el.dispatchEvent(new Event('error')); } catch (e) {}
+            }, 0);
+        }
+    }
+
+    /* 追加済み要素の事後除去 */
+    function removeBlockedElement(el, type) {
+        networkStats.elementBlocked++;
+        scheduleNetworkStatusUpdate();
+
+        markElementBlocked(el);
+
+        try {
+            if (type === 'script' || type === 'subdocument' ||
+                type === 'object' || type === 'stylesheet') {
+                if (el.parentNode) el.parentNode.removeChild(el);
+            } else {
+                el.style.setProperty('display', 'none', 'important');
+                el.removeAttribute('src');
+            }
+        } catch (e) {}
+    }
+
+    /* 追加済み要素の検査。ルールが変わらない限り、同じ要素は一度しか検査しない */
+    function checkExistingElement(el) {
+        try {
+            if (checkedElements) {
+                if (checkedElements.get(el) === elementCheckEpoch) return;
+                checkedElements.set(el, elementCheckEpoch);
+            }
+
+            var tag = String(el.localName || '').toLowerCase();
+            var attrs;
+
+            if (tag === 'object') attrs = ['data'];
+            else if (tag === 'link') attrs = ['href'];
+            else if (tag === 'img' || tag === 'source') attrs = ['src', 'srcset'];
+            else attrs = ['src'];
+
+            for (var i = 0; i < attrs.length; i++) {
+                var attr = attrs[i];
+                var value = el.getAttribute(attr);
+
+                if (value === null) continue;
+
+                var type = getElementRequestType(el, attr);
+                if (!type) continue;
+
+                if (attr === 'srcset') {
+                    if (shouldBlockSrcsetValue(value, type)) {
+                        neutralizeBlockedSrcset(el);
+                        el.removeAttribute('srcset');
+                    }
+                } else if (el.getAttribute('data-sab-blocked') !== '1' &&
+                    shouldBlockElementUrl(value, type)) {
+                    removeBlockedElement(el, type);
+                    return;
+                }
+            }
+        } catch (e) {}
+    }
+
+    function elementBlockActive() {
+        return elementBlockEnabled && elementHooksInstalled;
+    }
+
+    function collectElementsForBlocking(root, out) {
+        if (!root || root.nodeType !== 1) return;
+
+        try {
+            if (root.matches && root.matches(ELEMENT_SCAN_SELECTOR)) {
+                out.push(root);
+            }
+
+            if (root.querySelectorAll) {
+                var found = root.querySelectorAll(ELEMENT_SCAN_SELECTOR);
+
+                for (var i = 0; i < found.length; i++) out.push(found[i]);
+            }
+        } catch (e) {}
+    }
+
+    /* 同期版（互換・テスト用）。通常の監視経路は下の遅延キューを使う */
+    function scanElementForBlocking(root) {
+        if (!elementBlockActive()) return;
+
+        var list = [];
+        collectElementsForBlocking(root, list);
+
+        for (var i = 0; i < list.length; i++) checkExistingElement(list[i]);
+    }
+
+    function nowMs() {
+        return new Date().getTime();
+    }
+
+    /* 親が既に待ち行列にあるノードは、親のサブツリー走査で含まれるので除く */
+    function dedupeObserverRoots(roots) {
+        if (roots.length < 2 || typeof Set !== 'function') return roots;
+
+        var set = new Set(roots);
+        var out = [];
+
+        for (var i = 0; i < roots.length; i++) {
+            var p = roots[i].parentNode;
+            var covered = false;
+
+            while (p) {
+                if (set.has(p)) {
+                    covered = true;
+                    break;
+                }
+                p = p.parentNode;
+            }
+
+            if (!covered) out.push(roots[i]);
+        }
+
+        return out;
+    }
+
+    function queueObserverNode(node) {
+        if (observerRoots.length >= OBSERVER_ROOT_LIMIT) {
+            /* 溜まりすぎたら個別追跡をやめ、文書全体を1回走査する */
+            observerOverflow = true;
+            return;
+        }
+
+        observerRoots.push(node);
+    }
+
+    function scheduleObserverWork(delay) {
+        if (observerWorkScheduled) return;
+
+        observerWorkScheduled = true;
+
+        if (!delay && typeof window.requestIdleCallback === 'function') {
+            try {
+                window.requestIdleCallback(runObserverWork, { timeout: 500 });
+                return;
+            } catch (e) {}
+        }
+
+        setTimeout(runObserverWork, delay || 16);
+    }
+
+    function runObserverWork() {
+        observerWorkScheduled = false;
+
+        var started = nowMs();
+        var i;
+
+        /* 1. 追加ノードの展開（サブツリー内の対象要素を集める） */
+        if (observerOverflow) {
+            observerOverflow = false;
+            observerRoots = [];
+
+            if (document.documentElement) {
+                observerRoots.push(document.documentElement);
+            }
+        }
+
+        var roots = dedupeObserverRoots(observerRoots);
+        observerRoots = [];
+
+        for (i = 0; i < roots.length; i++) {
+            /* 少なくとも1件は進める。以降は時間予算を超えたら次回へ */
+            if (i > 0 && nowMs() - started > OBSERVER_SLICE_MS) break;
+
+            var root = roots[i];
+
+            if (root.isConnected === false) continue;
+
+            if (isTargetDomain) cleanAdSpaceInNode(root);
+            if (elementBlockActive()) collectElementsForBlocking(root, observerChecks);
+        }
+
+        if (i < roots.length) {
+            observerRoots = roots.slice(i).concat(observerRoots);
+        }
+
+        /* 2. 要素の検査（時間予算つき） */
+        while (observerCheckIndex < observerChecks.length) {
+            if (nowMs() - started > OBSERVER_SLICE_MS) break;
+
+            checkExistingElement(observerChecks[observerCheckIndex++]);
+        }
+
+        if (observerCheckIndex >= observerChecks.length) {
+            observerChecks = [];
+            observerCheckIndex = 0;
+        }
+
+        if (observerRoots.length || observerCheckIndex < observerChecks.length) {
+            scheduleObserverWork(4);
+        }
+    }
+
+    function scheduleDocumentElementScan() {
+        if (elementScanScheduled || !elementHooksInstalled) return;
+
+        elementScanScheduled = true;
+
+        setTimeout(function () {
+            elementScanScheduled = false;
+
+            try {
+                if (document.documentElement) {
+                    /* ルールが変わった可能性があるので、全要素を再検査の対象にする */
+                    elementCheckEpoch++;
+                    observerRoots.push(document.documentElement);
+                    scheduleObserverWork();
+                }
+            } catch (e) {}
+        }, 0);
+    }
+
+    function hookElementUrlProperty(ctorName, prop, attr, isSrcset) {
+        try {
+            var Ctor = window[ctorName];
+            if (!Ctor || !Ctor.prototype) return false;
+
+            var proto = Ctor.prototype;
+            var desc = Object.getOwnPropertyDescriptor(proto, prop);
+
+            if (!desc || typeof desc.set !== 'function' || !desc.configurable) {
+                return false;
+            }
+
+            var nativeSet = desc.set;
+
+            Object.defineProperty(proto, prop, {
+                configurable: true,
+                enumerable: desc.enumerable,
+                get: desc.get,
+                set: function (value) {
+                    try {
+                        var type = getElementRequestType(this, attr);
+
+                        if (type) {
+                            if (isSrcset) {
+                                if (shouldBlockSrcsetValue(value, type)) {
+                                    neutralizeBlockedSrcset(this);
+                                    return;
+                                }
+                            } else if (shouldBlockElementUrl(value, type)) {
+                                neutralizeBlockedElement(this, type);
+                                return;
+                            }
+                        }
+                    } catch (e) {}
+
+                    return nativeSet.call(this, value);
+                }
+            });
+
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function hookSendBeacon() {
+        try {
+            if (typeof navigator === 'undefined' ||
+                typeof navigator.sendBeacon !== 'function') {
+                return false;
+            }
+
+            var nativeBeacon = navigator.sendBeacon;
+
+            var wrappedBeacon = function (url) {
+                try {
+                    var resolved = resolveRequestUrl(url);
+
+                    if (
+                        elementBlockEnabled &&
+                        /^https?:\/\//i.test(resolved) &&
+                        shouldBlockRequest(resolved, 'ping', 'POST')
+                    ) {
+                        networkStats.beaconBlocked++;
+                        scheduleNetworkStatusUpdate();
+                        return false;
+                    }
+                } catch (e) {}
+
+                return nativeBeacon.apply(this, arguments);
+            };
+
+            var proto = window.Navigator && window.Navigator.prototype;
+
+            if (proto && proto.sendBeacon === nativeBeacon) {
+                proto.sendBeacon = wrappedBeacon;
+            } else {
+                navigator.sendBeacon = wrappedBeacon;
+            }
+
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function installElementHooks() {
+        if (elementHooksInstalled) return true;
+        if (!elementBlockEnabled) return false;
+
+        var ok = false;
+
+        try {
+            var nativeSetAttribute =
+                window.Element && window.Element.prototype &&
+                window.Element.prototype.setAttribute;
+
+            if (typeof nativeSetAttribute === 'function') {
+                nativeElementSetAttribute = nativeSetAttribute;
+
+                var wrappedSetAttribute = function (name, value) {
+                    try {
+                        if (typeof name === 'string') {
+                            var attr = name.toLowerCase();
+
+                            if (
+                                attr === 'src' || attr === 'href' ||
+                                attr === 'data' || attr === 'srcset'
+                            ) {
+                                var type = getElementRequestType(this, attr);
+
+                                if (type) {
+                                    if (attr === 'srcset') {
+                                        if (shouldBlockSrcsetValue(value, type)) {
+                                            neutralizeBlockedSrcset(this);
+                                            return;
+                                        }
+                                    } else if (shouldBlockElementUrl(value, type)) {
+                                        neutralizeBlockedElement(this, type);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e) {}
+
+                    return nativeSetAttribute.apply(this, arguments);
+                };
+
+                window.Element.prototype.setAttribute = wrappedSetAttribute;
+                ok = window.Element.prototype.setAttribute === wrappedSetAttribute;
+            }
+        } catch (e) {}
+
+        var targets = [
+            ['HTMLScriptElement', 'src', 'src'],
+            ['HTMLImageElement', 'src', 'src'],
+            ['HTMLIFrameElement', 'src', 'src'],
+            ['HTMLEmbedElement', 'src', 'src'],
+            ['HTMLMediaElement', 'src', 'src'],
+            ['HTMLSourceElement', 'src', 'src'],
+            ['HTMLTrackElement', 'src', 'src'],
+            ['HTMLObjectElement', 'data', 'data'],
+            ['HTMLLinkElement', 'href', 'href'],
+            ['HTMLImageElement', 'srcset', 'srcset', true],
+            ['HTMLSourceElement', 'srcset', 'srcset', true]
+        ];
+
+        for (var i = 0; i < targets.length; i++) {
+            if (hookElementUrlProperty(targets[i][0], targets[i][1], targets[i][2], targets[i][3])) {
+                ok = true;
+            }
+        }
+
+        hookSendBeacon();
+
+        elementHooksInstalled = ok;
+        return ok;
+    }
+
+    function updateElementBlockUi() {
+        setStatusText(
+            'sab-element-block-status',
+            elementBlockEnabled ? 'ON' : 'OFF'
+        );
+
+        var button = document.getElementById('sab-element-block-toggle');
+
+        if (button) {
+            button.textContent = elementBlockEnabled ? 'OFFにする' : 'ONにする';
+        }
+    }
+
+    function setElementBlockEnabled(enabled) {
+        elementBlockEnabled = !!enabled;
+
+        try {
+            if (window.localStorage) {
+                if (elementBlockEnabled) {
+                    window.localStorage.removeItem(ELEMENT_BLOCK_STORAGE_KEY);
+                } else {
+                    window.localStorage.setItem(ELEMENT_BLOCK_STORAGE_KEY, 'off');
+                }
+            }
+        } catch (e) {}
+
+        /* ON にしたとき、フックが未導入なら導入する（導入済みならスイッチだけで有効になる） */
+        if (elementBlockEnabled) installNetworkHooks();
+
+        updateElementBlockUi();
+    }
+
     function installNetworkHooks() {
         fetchHookInstalled = installFetchHook();
         xhrHookInstalled = installXhrHook();
-        networkHooksInstalled = fetchHookInstalled || xhrHookInstalled;
+        elementHooksInstalled = installElementHooks();
+
+        networkHooksInstalled =
+            fetchHookInstalled || xhrHookInstalled || elementHooksInstalled;
+
+        scheduleDocumentElementScan();
+
         return networkHooksInstalled;
     }
 
@@ -2709,7 +3753,7 @@
             ' / 未対応 ' + networkStats.unsupported);
 
         addResult('通信ルール索引',
-            !!networkBlockRuleIndex && !!networkExceptionRuleIndex,
+            !!networkBlockBucket && !!networkExceptionBucket,
             'ドメイン別索引を構築済み');
 
         addResult('fetchフック', fetchHookInstalled,
@@ -2718,8 +3762,16 @@
         addResult('XMLHttpRequestフック', xhrHookInstalled,
             xhrHookInstalled ? 'XHR通信を判定可能です' : '利用できないか、設定できません');
 
+        addResult('要素フック（src / setAttribute）',
+            elementBlockEnabled ? elementHooksInstalled : null,
+            !elementBlockEnabled ?
+                'このサイトでは要素遮断をOFFにしています' :
+                (elementHooksInstalled ?
+                    'script・img・iframe等のsrc設定を判定可能です' :
+                    '利用できないか、設定できません'));
+
         addResult('通信遮断', null,
-            'fetch・XHRが対象です。画像・iframe等のブラウザ内部通信は対象外です');
+            'fetch・XHR・動的に追加される要素・sendBeaconが対象です。HTMLに最初から書かれた要素は読込開始後の除去になります');
 
         addResult('MutationObserver', observerStarted && !!observer,
             observerStarted && observer ? 'DOM監視を開始しています' : '監視が開始されていません');
@@ -2839,8 +3891,13 @@
 
         observer = new MutationObserver(function (mutations) {
             var changed = false;
+            var needWork = isTargetDomain || elementBlockActive();
             var i, j, mutation, node;
 
+            /*
+             * コールバックでは「追加ノードを記録するだけ」にする。
+             * 重い走査・判定は遅延キュー（runObserverWork）で時間予算内に行う。
+             */
             for (i = 0; i < mutations.length; i++) {
                 mutation = mutations[i];
                 if (mutation.type !== 'childList') continue;
@@ -2852,8 +3909,12 @@
                     if (isOwnStyleNode(node)) continue;
 
                     changed = true;
-                    if (isTargetDomain) cleanAdSpaceInNode(node);
+                    if (needWork) queueObserverNode(node);
                 }
+            }
+
+            if (needWork && (observerRoots.length || observerOverflow)) {
+                scheduleObserverWork();
             }
 
             if (changed) scheduleUpdate();
@@ -2881,71 +3942,245 @@
         setStatusText('sab-network-status', filterStatus.network);
     }
 
-    function processEasyList(currentHost) {
-        var easyListText = '';
+    /* ===== フィルターリストのキャッシュ（IndexedDB） =====
+     * localStorage は容量が小さく、サイト自身のストレージを圧迫する恐れが
+     * あるため IndexedDB を使用する。使えない環境では従来どおり毎回取得する。
+     */
+
+    var FILTER_CACHE_DB = 'sab-filter-cache';
+    var FILTER_CACHE_STORE = 'lists';
+    var FILTER_CACHE_TTL = 24 * 60 * 60 * 1000;
+    var FILTER_CACHE_TIMEOUT = 1500;
+
+    /* 開いている接続の一覧（ページを離れるときにまとめて閉じる） */
+    var trackedFilterCacheDbs = [];
+
+    function closeFilterCacheDb(db) {
+        if (!db) return;
+
+        /* 保留中のトランザクションがあれば、完了後に閉じられる */
+        try { db.close(); } catch (e) {}
+
+        var i = trackedFilterCacheDbs.indexOf(db);
+        if (i !== -1) trackedFilterCacheDbs.splice(i, 1);
+    }
+
+    try {
+        if (typeof window.addEventListener === 'function') {
+            window.addEventListener('pagehide', function () {
+                var list = trackedFilterCacheDbs.slice();
+
+                for (var i = 0; i < list.length; i++) {
+                    closeFilterCacheDb(list[i]);
+                }
+            });
+        }
+    } catch (e) {}
+
+    function openFilterCacheDb(callback) {
+        var done = false;
+
+        function finish(db) {
+            if (done) return;
+            done = true;
+            callback(db);
+        }
 
         try {
-            easyListText = SLEX_httpGet(
-                'https://easylist.to/easylist/easylist.txt'
-            );
-
-            if (typeof easyListText === 'string' && easyListText.length > 0) {
-                setPanelStatus(
-                    'easyList',
-                    'sab-easylist-status',
-                    '取得成功（' + easyListText.length + '文字）'
-                );
-
-                var easyBundle = parseFilterListBundle(
-                    easyListText,
-                    'EasyList',
-                    currentHost,
-                    maxCssSelectors
-                );
-                var parsed = easyBundle.cosmetic;
-                var easyNetwork = easyBundle.network;
-
-                easyListParsed = true;
-
-                setPanelStatus(
-                    'ruleStats',
-                    'sab-rule-stats',
-                    'CSS ' + parsed.cssCount +
-                    ' / 対象 ' + parsed.matchedCssCount +
-                    ' / 例外 ' + parsed.exceptionCount +
-                    '（対象 ' + parsed.matchedExceptionCount + '）'
-                );
-
-                var appliedCount = applyEasyListCss(parsed.selectors);
-
-                easyListCssInstalled =
-                    appliedCount > 0 &&
-                    !!document.getElementById(easyListStyleId);
-
-                setPanelStatus('appliedCss', 'sab-applied-css', appliedCount + '件');
-
-                filterStatus.ruleStats +=
-                    ' / 優先 ' + parsed.specificCount +
-                    ' / 共通 ' + parsed.generalCount;
-
-                setStatusText('sab-rule-stats', filterStatus.ruleStats);
-
-                easyListNetworkRules = easyNetwork.rules;
-                easyListNetworkExceptions = easyNetwork.exceptionRules;
-                networkStats._easyListUnsupported = easyNetwork.unsupported;
-            } else {
-                easyListParsed = false;
-                easyListCssInstalled = false;
-
-                setPanelStatus('easyList', 'sab-easylist-status', '取得失敗');
-                setPanelStatus('ruleStats', 'sab-rule-stats', '対象なし');
-                setPanelStatus('appliedCss', 'sab-applied-css', '未適用');
-
-                networkStats._easyListUnsupported = 0;
-                easyListNetworkRules = [];
-                easyListNetworkExceptions = [];
+            if (typeof indexedDB === 'undefined' || !indexedDB) {
+                finish(null);
+                return;
             }
+
+            var request = indexedDB.open(FILTER_CACHE_DB, 1);
+
+            request.onupgradeneeded = function () {
+                try {
+                    var db = request.result;
+                    if (!db.objectStoreNames.contains(FILTER_CACHE_STORE)) {
+                        db.createObjectStore(FILTER_CACHE_STORE, {
+                            keyPath: 'url'
+                        });
+                    }
+                } catch (e) {}
+            };
+
+            request.onsuccess = function () {
+                var db = request.result;
+
+                /* タイムアウト等で既に見切った後に成功した接続は、使われないので閉じる */
+                if (done) {
+                    try { db.close(); } catch (e) {}
+                    return;
+                }
+
+                /* 他のタブがバージョンを上げようとしたら、自分から接続を閉じる */
+                try {
+                    db.onversionchange = function () {
+                        closeFilterCacheDb(db);
+                    };
+                } catch (e) {}
+
+                trackedFilterCacheDbs.push(db);
+                finish(db);
+            };
+            request.onerror = function () { finish(null); };
+            request.onblocked = function () { finish(null); };
+
+            setTimeout(function () { finish(null); }, FILTER_CACHE_TIMEOUT);
         } catch (e) {
+            finish(null);
+        }
+    }
+
+    function readFilterCache(db, url, callback) {
+        var done = false;
+
+        function finish(record) {
+            if (done) return;
+            done = true;
+            callback(record);
+        }
+
+        if (!db) {
+            finish(null);
+            return;
+        }
+
+        try {
+            var tx = db.transaction(FILTER_CACHE_STORE, 'readonly');
+            var req = tx.objectStore(FILTER_CACHE_STORE).get(url);
+
+            req.onsuccess = function () {
+                var r = req.result;
+                finish(r && typeof r.text === 'string' && r.text.length ? r : null);
+            };
+            req.onerror = function () { finish(null); };
+            tx.onabort = function () { finish(null); };
+
+            setTimeout(function () { finish(null); }, FILTER_CACHE_TIMEOUT);
+        } catch (e) {
+            finish(null);
+        }
+    }
+
+    function writeFilterCache(db, url, text) {
+        if (!db) return;
+
+        try {
+            var tx = db.transaction(FILTER_CACHE_STORE, 'readwrite');
+
+            /* 容量不足などで失敗しても、ページ側へエラーを漏らさない */
+            tx.onerror = function () {};
+            tx.onabort = function () {};
+
+            var putRequest = tx.objectStore(FILTER_CACHE_STORE).put({
+                url: url,
+                text: text,
+                time: new Date().getTime()
+            });
+
+            putRequest.onerror = function () {};
+        } catch (e) {}
+    }
+
+    var FILTER_CACHE_MAX_STALE = 14 * 24 * 60 * 60 * 1000;
+    var FILTER_REFRESH_DELAY = 8000;
+    var filterRefreshScheduled = {};
+
+    /* 期限切れキャッシュを使った後、時間を置いてバックグラウンドで更新する */
+    function scheduleFilterCacheRefresh(url) {
+        if (filterRefreshScheduled[url]) return;
+        if (typeof SLEX_httpGet !== 'function') return;
+
+        filterRefreshScheduled[url] = true;
+
+        setTimeout(function () {
+            try {
+                var text = SLEX_httpGet(url);
+
+                if (typeof text === 'string' && text.length > 0) {
+                    /* 待機中に接続を持ち続けないよう、書き込みの直前に開いて直後に閉じる */
+                    openFilterCacheDb(function (db) {
+                        if (!db) return;
+
+                        writeFilterCache(db, url, text);
+                        closeFilterCacheDb(db);
+                    });
+                }
+            } catch (e) {}
+        }, FILTER_REFRESH_DELAY);
+    }
+
+    /*
+     * コールバックの引数: (text, note)
+     * 1. 期限内のキャッシュ        → そのまま使用
+     * 2. 期限切れ（14日以内）      → 先に使用し、あとでバックグラウンド更新
+     * 3. キャッシュなし／古すぎる  → 同期取得（初回のみ）
+     */
+    function getFilterListText(db, url, callback) {
+        readFilterCache(db, url, function (record) {
+            var now = new Date().getTime();
+            var age = record ? now - record.time : -1;
+
+            if (record && age >= 0 && age < FILTER_CACHE_TTL) {
+                callback(record.text, '・キャッシュ');
+                return;
+            }
+
+            if (record && age >= 0 && age < FILTER_CACHE_MAX_STALE) {
+                callback(record.text, '・キャッシュ（後で更新）');
+                scheduleFilterCacheRefresh(url);
+                return;
+            }
+
+            var text = '';
+            var fetchError = false;
+
+            if (typeof SLEX_httpGet === 'function') {
+                try {
+                    text = SLEX_httpGet(url);
+                } catch (e) {
+                    fetchError = true;
+                }
+            }
+
+            if (typeof text === 'string' && text.length > 0) {
+                writeFilterCache(db, url, text);
+                callback(text, '');
+                return;
+            }
+
+            if (record) {
+                callback(record.text, '・古いキャッシュ');
+                return;
+            }
+
+            callback(
+                '',
+                typeof SLEX_httpGet === 'function' ?
+                    (fetchError ? '（例外）' : '') : '（SLEX_httpGetなし）'
+            );
+        });
+    }
+
+    /* 解析済みルールを反映し、通信フックを早めに有効化する */
+    function applyNetworkRulesNow() {
+        try {
+            updateNetworkStatsFromParsed();
+            installNetworkHooks();
+            updateNetworkStatus();
+        } catch (e) {}
+    }
+
+    function processEasyList(currentHost, easyListText, sourceNote, done) {
+        sourceNote = sourceNote || '';
+
+        function finish() {
+            if (typeof done === 'function') done();
+        }
+
+        function onError() {
             easyListParsed = false;
             easyListCssInstalled = false;
             networkStats._easyListUnsupported = 0;
@@ -2955,61 +4190,101 @@
             setPanelStatus('easyList', 'sab-easylist-status', 'エラー');
             setPanelStatus('ruleStats', 'sab-rule-stats', 'エラー');
             setPanelStatus('appliedCss', 'sab-applied-css', 'エラー');
+
+            finish();
+        }
+
+        if (!(typeof easyListText === 'string' && easyListText.length > 0)) {
+            easyListParsed = false;
+            easyListCssInstalled = false;
+
+            setPanelStatus('easyList', 'sab-easylist-status', '取得失敗' + sourceNote);
+            setPanelStatus('ruleStats', 'sab-rule-stats', '対象なし');
+            setPanelStatus('appliedCss', 'sab-applied-css', '未適用');
+
+            networkStats._easyListUnsupported = 0;
+            easyListNetworkRules = [];
+            easyListNetworkExceptions = [];
+
+            finish();
+            return;
+        }
+
+        try {
+            setPanelStatus(
+                'easyList',
+                'sab-easylist-status',
+                '取得成功（' + easyListText.length + '文字' + sourceNote + '）'
+            );
+            setPanelStatus('ruleStats', 'sab-rule-stats', '解析中...');
+
+            parseFilterListBundleAsync(
+                easyListText,
+                'EasyList',
+                currentHost,
+                maxCssSelectors,
+                function (easyBundle) {
+                    if (!easyBundle) {
+                        onError();
+                        return;
+                    }
+
+                    try {
+                        var parsed = easyBundle.cosmetic;
+                        var easyNetwork = easyBundle.network;
+
+                        easyListParsed = true;
+
+                        setPanelStatus(
+                            'ruleStats',
+                            'sab-rule-stats',
+                            'CSS ' + parsed.cssCount +
+                            ' / 対象 ' + parsed.matchedCssCount +
+                            ' / 例外 ' + parsed.exceptionCount +
+                            '（対象 ' + parsed.matchedExceptionCount + '）'
+                        );
+
+                        var appliedCount = applyEasyListCss(parsed.selectors);
+
+                        easyListCssInstalled =
+                            appliedCount > 0 &&
+                            !!document.getElementById(easyListStyleId);
+
+                        setPanelStatus('appliedCss', 'sab-applied-css', appliedCount + '件');
+
+                        filterStatus.ruleStats +=
+                            ' / 優先 ' + parsed.specificCount +
+                            ' / 共通 ' + parsed.generalCount;
+
+                        setStatusText('sab-rule-stats', filterStatus.ruleStats);
+
+                        easyListNetworkRules = easyNetwork.rules;
+                        easyListNetworkExceptions = easyNetwork.exceptionRules;
+                        networkStats._easyListUnsupported = easyNetwork.unsupported;
+
+                        /* EasyPrivacyの解析を待たずに通信遮断を開始する */
+                        applyNetworkRulesNow();
+                    } catch (e) {
+                        onError();
+                        return;
+                    }
+
+                    finish();
+                }
+            );
+        } catch (e) {
+            onError();
         }
     }
 
-    function processEasyPrivacy(currentHost) {
-        var easyPrivacyText = '';
+    function processEasyPrivacy(currentHost, easyPrivacyText, sourceNote, done) {
+        sourceNote = sourceNote || '';
 
-        try {
-            easyPrivacyText = SLEX_httpGet(
-                'https://easylist.to/easylist/easyprivacy.txt'
-            );
+        function finish() {
+            if (typeof done === 'function') done();
+        }
 
-            if (typeof easyPrivacyText === 'string' && easyPrivacyText.length > 0) {
-                easyPrivacyFetched = true;
-
-                setPanelStatus(
-                    'privacy',
-                    'sab-privacy-status',
-                    '取得成功（' + easyPrivacyText.length + '文字）'
-                );
-
-                var privacyBundle = parseFilterListBundle(
-                    easyPrivacyText,
-                    'EasyPrivacy',
-                    currentHost,
-                    maxPrivacySelectors
-                );
-                var privacyParsed = privacyBundle.cosmetic;
-                var privacyNetwork = privacyBundle.network;
-
-                var privacyCount = applyPrivacyCss(privacyParsed.selectors);
-
-                easyPrivacyCssInstalled =
-                    privacyCount > 0 &&
-                    !!document.getElementById(privacyStyleId);
-
-                privacyNetworkRules = privacyNetwork.rules;
-                privacyNetworkExceptions = privacyNetwork.exceptionRules;
-                networkStats._privacyUnsupported = privacyNetwork.unsupported;
-
-                easyPrivacyParsed = true;
-
-                setPanelStatus('privacyCss', 'sab-privacy-css', privacyCount + '件');
-            } else {
-                easyPrivacyFetched = false;
-                easyPrivacyParsed = false;
-                easyPrivacyCssInstalled = false;
-
-                privacyNetworkRules = [];
-                privacyNetworkExceptions = [];
-                networkStats._privacyUnsupported = 0;
-
-                setPanelStatus('privacy', 'sab-privacy-status', '取得失敗');
-                setPanelStatus('privacyCss', 'sab-privacy-css', '未適用');
-            }
-        } catch (e) {
+        function onError() {
             easyPrivacyFetched = false;
             easyPrivacyParsed = false;
             easyPrivacyCssInstalled = false;
@@ -3020,6 +4295,73 @@
 
             setPanelStatus('privacy', 'sab-privacy-status', 'エラー');
             setPanelStatus('privacyCss', 'sab-privacy-css', 'エラー');
+
+            finish();
+        }
+
+        if (!(typeof easyPrivacyText === 'string' && easyPrivacyText.length > 0)) {
+            easyPrivacyFetched = false;
+            easyPrivacyParsed = false;
+            easyPrivacyCssInstalled = false;
+
+            privacyNetworkRules = [];
+            privacyNetworkExceptions = [];
+            networkStats._privacyUnsupported = 0;
+
+            setPanelStatus('privacy', 'sab-privacy-status', '取得失敗' + sourceNote);
+            setPanelStatus('privacyCss', 'sab-privacy-css', '未適用');
+
+            finish();
+            return;
+        }
+
+        try {
+            easyPrivacyFetched = true;
+
+            setPanelStatus(
+                'privacy',
+                'sab-privacy-status',
+                '取得成功（' + easyPrivacyText.length + '文字' + sourceNote + '）'
+            );
+
+            parseFilterListBundleAsync(
+                easyPrivacyText,
+                'EasyPrivacy',
+                currentHost,
+                maxPrivacySelectors,
+                function (privacyBundle) {
+                    if (!privacyBundle) {
+                        onError();
+                        return;
+                    }
+
+                    try {
+                        var privacyParsed = privacyBundle.cosmetic;
+                        var privacyNetwork = privacyBundle.network;
+
+                        var privacyCount = applyPrivacyCss(privacyParsed.selectors);
+
+                        easyPrivacyCssInstalled =
+                            privacyCount > 0 &&
+                            !!document.getElementById(privacyStyleId);
+
+                        privacyNetworkRules = privacyNetwork.rules;
+                        privacyNetworkExceptions = privacyNetwork.exceptionRules;
+                        networkStats._privacyUnsupported = privacyNetwork.unsupported;
+
+                        easyPrivacyParsed = true;
+
+                        setPanelStatus('privacyCss', 'sab-privacy-css', privacyCount + '件');
+                    } catch (e) {
+                        onError();
+                        return;
+                    }
+
+                    finish();
+                }
+            );
+        } catch (e) {
+            onError();
         }
     }
 
@@ -3048,23 +4390,37 @@
         setPanelStatus('siteCss', 'sab-site-css', siteAppliedCount + '件');
         setPanelStatus('elementCount', 'sab-element-count', '診断は手動更新');
 
-        if (typeof SLEX_httpGet !== 'function') {
-            setPanelStatus('easyList', 'sab-easylist-status', '取得不可：SLEX_httpGetなし');
-            setPanelStatus('privacy', 'sab-privacy-status', '取得不可：SLEX_httpGetなし');
-            return;
-        }
-
         var currentHost = getCurrentHost();
+        var EASYLIST_URL = 'https://easylist.to/easylist/easylist.txt';
+        var EASYPRIVACY_URL = 'https://easylist.to/easylist/easyprivacy.txt';
 
-        processEasyList(currentHost);
+        openFilterCacheDb(function (db) {
+            getFilterListText(db, EASYLIST_URL, function (listText, listNote) {
+                processEasyList(currentHost, listText, listNote, function () {
+                    setTimeout(function () {
+                        getFilterListText(
+                            db,
+                            EASYPRIVACY_URL,
+                            function (privacyText, privacyNote) {
+                                /* 読み込みが済んだので接続を閉じる（解析中は保持しない） */
+                                closeFilterCacheDb(db);
 
-        setTimeout(function () {
-            processEasyPrivacy(currentHost);
-
-            setTimeout(function () {
-                finalizeFilterInitialization();
-            }, 30);
-        }, 30);
+                                processEasyPrivacy(
+                                    currentHost,
+                                    privacyText,
+                                    privacyNote,
+                                    function () {
+                                        setTimeout(function () {
+                                            finalizeFilterInitialization();
+                                        }, 30);
+                                    }
+                                );
+                            }
+                        );
+                    }, 30);
+                });
+            });
+        });
     }
 
     function createPanel() {
@@ -3111,8 +4467,11 @@
             '<div style="margin-top:8px;padding:8px;background:#303134;border-radius:6px;">' +
             '<div style="font-weight:bold;">通信ルール</div>' +
             '<div id="sab-network-status">未解析</div>' +
-            '<div id="sab-network-detail" style="font-size:11px;color:#cccccc;">判定 0 / 例外 0 / fetch 0 / XHR 0</div>' +
-            '<div style="font-size:10px;color:#bbbbbb;margin-top:4px;">fetch・XHRが対象です。画像・iframe等は対象外です。</div>' +
+            '<div id="sab-network-detail" style="font-size:11px;color:#cccccc;">判定 0 / 例外 0 / fetch 0 / XHR 0 / 要素 0 / Beacon 0</div>' +
+            '<div style="font-size:10px;color:#bbbbbb;margin-top:4px;">fetch・XHR・動的に追加される要素・sendBeaconが対象です。</div>' +
+            '<div style="margin-top:6px;">要素遮断（このサイト）：<span id="sab-element-block-status">ON</span> ' +
+            '<button type="button" id="sab-element-block-toggle" style="display:inline-block;padding:4px 9px;margin-left:4px;background:#8d6e00;color:#ffffff;border:0;border-radius:5px;font-size:11px;cursor:pointer;">OFFにする</button></div>' +
+            '<div style="font-size:10px;color:#bbbbbb;margin-top:4px;">表示が崩れるときはOFFにしてください。設定はこのサイトだけに保存され、すでに除去した要素は再読み込みで元に戻ります。</div>' +
             '</div>' +
 
             '<div style="margin-top:12px;padding-top:10px;border-top:1px solid #555;">' +
@@ -3201,6 +4560,14 @@
         }
 
         updateFilterPanel();
+        updateElementBlockUi();
+
+        document.getElementById('sab-element-block-toggle').addEventListener(
+            'click',
+            function () {
+                setElementBlockEnabled(!elementBlockEnabled);
+            }
+        );
 
         document.getElementById('sab-close-button').addEventListener(
             'click',
@@ -3327,11 +4694,14 @@
 
         setTimeout(function () {
             loadFilters();
-        }, 500);
+        }, 100);
     }
 
     function initialize() {
         if (initialized || !document.body) return;
+
+        /* 広告iframeなどのサブフレームでは何もしない */
+        if (!isTopFrame) return;
 
         initialized = true;
         showShield();
