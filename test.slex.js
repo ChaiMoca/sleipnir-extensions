@@ -1,14 +1,14 @@
 // ==UserScript==
-// @name        MyAdCleaner Lite
+// @name        MyAdCleaner
 // @namespace   custom.sleipnir
 // @author      666
-// @description Game8・GameWith専用広告除去＆通信削減（軽量最適化版）
+// @description Game8・GameWith専用広告除去＆通信削減
 // @include     https://game8.jp/*
 // @include     https://*.game8.jp/*
 // @include     https://gamewith.jp/*
 // @include     https://*.gamewith.jp/*
 // @run-at      document-start
-// @version     1.6.0
+// @version     1.0.0
 // ==/UserScript==
 
 (function () {
