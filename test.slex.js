@@ -185,38 +185,7 @@
         }
     }
 
-    /* ===== 3. 下部固定広告（左上に閉じるボタンを持つ固定帯） ===== */
-
-    var CLOSE_TEXT = /^(×|✕|✖|x|close|閉じる)$/i;
-    var CLOSE_HINT = /(close|dismiss|batsu|batu)/i;
-    var CLOSE_SEL = '[aria-label*="close" i],[title*="close" i],[class*="close" i],[class*="dismiss" i],button,[role="button"]';
-
-    function isClose(el, vw) {
-        if (el.hasAttribute('data-mac')) return false;
-        var t = el.childElementCount < 3 ? el.textContent.trim() : '';
-        if (!(t && t.length < 5 && CLOSE_TEXT.test(t)) &&
-            !CLOSE_HINT.test(nm(el) + ' ' + (el.getAttribute('aria-label') || el.title || el.getAttribute('alt') || ''))) return false;
-        var r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && r.width <= 80 && r.height <= 80 && r.left <= vw * 0.4;
-    }
-
-    function overlay(btn, vw, vh) {
-        for (var p = btn.parentElement, d = 0; d < 6 && p; d++, p = p.parentElement) {
-            if (p.hasAttribute('data-mac') || STOP[p.tagName]) break;
-            var n = nm(p);
-            if (SAFE.test(n) && !AD.test(n)) break;
-            var r = p.getBoundingClientRect();
-            if (r.bottom >= vh - 24 && r.top >= vh * 0.5 && r.height > 24 && r.height <= 240 && r.width >= vw * 0.5) {
-                var pos = getComputedStyle(p).position;
-                if (pos === 'fixed' || pos === 'sticky') {
-                    hide(p);
-                    break;
-                }
-            }
-        }
-    }
-
-    /* ===== 4. 追加DOMのバッチ処理 ===== */
+    /* ===== 3. 追加DOMのバッチ処理 ===== */
 
     function each(node, s, fn) {
         if (node.matches && node.matches(s)) fn(node);
@@ -224,11 +193,7 @@
     }
 
     function process(node) {
-        var vw = innerWidth, vh = innerHeight;
         each(node, ALL, collapse);
-        if (vw && vh) each(node, CLOSE_SEL, function (b) {
-            if (isClose(b, vw)) overlay(b, vw, vh);
-        });
         each(node, 'script[src],iframe[src]', clean);
     }
 
